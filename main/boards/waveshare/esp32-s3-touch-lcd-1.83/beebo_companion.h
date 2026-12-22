@@ -14,6 +14,8 @@
 #define BEEBO_COMPANION_H_
 
 #include <atomic>
+#include <cmath>
+#include <string>
 #include <cstdlib>
 #include <ctime>
 #include <functional>
@@ -30,6 +32,8 @@
 #include "backlight.h"
 #include "board.h"
 #include "display.h"
+#include "mcp_server.h"
+#include "settings.h"
 
 namespace beebo {
 
@@ -40,13 +44,19 @@ constexpr int kWakeHour = 7;                                  // 7:00 AM
 constexpr uint8_t kBedtimeBrightness = 8;                     // percent
 constexpr int64_t kTickUs = 20LL * 1000 * 1000;               // housekeeping every 20 s
 constexpr int64_t kPetShowUs = 3LL * 1000 * 1000;             // happy face for 3 s
-constexpr int64_t kPetDebounceUs = 1200LL * 1000;             // ignore taps closer than 1.2 s
-constexpr int64_t kRubWindowUs = 4LL * 1000 * 1000;           // taps within 4 s count as a rub
 constexpr int64_t kRtcFallbackUs = 180LL * 1000 * 1000;       // use RTC if no internet time after 3 min
-constexpr int64_t kImuPeriodUs = 60LL * 1000;                 // read motion sensor ~16x per second
-constexpr int kJoltMilliG = 1500;                             // sample-to-sample change counted as a jolt
-constexpr int kJoltsForShake = 3;                             // jolts needed...
-constexpr int64_t kShakeWindowUs = 1200LL * 1000;             // ...within this window
+constexpr int64_t kImuPeriodUs = 40LL * 1000;                 // read motion sensor 25x per second
+constexpr int kMotionMilliG = 150;                            // any movement (for boredom check-in)
+constexpr int kShakeMilliG = 700;                             // strong deviation from 1 g = shake sample
+constexpr int kShakeHits = 4;                                 // shake samples needed...
+constexpr int64_t kShakeWindowUs = 1000LL * 1000;             // ...within 1 second
+constexpr int64_t kTapDebounceUs = 250LL * 1000;              // ignore taps closer than this
+constexpr int64_t kTapWindowUs = 2500LL * 1000;               // taps in this window add up
+constexpr int kTapsForTickle = 4;                             // 4 quick taps = tickle
+constexpr int32_t kRubTravelPx = 220;                         // rubbing finger this far = tickle
+constexpr int64_t kBoredAfterUs = 60LL * 60 * 1000000;        // still + untouched for 60 min
+constexpr int64_t kCheckinBackoffUs = 2LL * 60 * 60 * 1000000;  // then wait 2 h before trying again
+constexpr int64_t kHungerStepUs = 15LL * 60 * 1000000;        // tummy -1 every 15 min awake
 constexpr int64_t kDizzyCooldownUs = 4LL * 1000 * 1000;       // between dizzy faces
 constexpr int64_t kTalkCooldownUs = 30LL * 1000 * 1000;       // between spoken tickle/dizzy reactions
 constexpr int64_t kDizzyShowUs = 4LL * 1000 * 1000;           // dizzy face duration
@@ -190,13 +200,14 @@ private:
 // ---------------------------------------------------------------------------
 class Companion {
 public:
-    // wake_screen: called on every pet so the screen leaves power-save.
+    // wake_screen: called on every touch/motion so the screen leaves power-save.
     void Start(i2c_master_bus_handle_t bus, lv_indev_t* touch, std::function<void()> wake_screen) {
         wake_screen_ = std::move(wake_screen);
         setenv("TZ", kTimeZone, 1);
         tzset();
 
         rtc_.Init(bus);
+        LoadState();
 
         if (imu_.Init(bus)) {
             esp_timer_create_args_t imu = {};
@@ -208,8 +219,10 @@ public:
             }
         }
 
+        touch_ = touch;
         if (touch != nullptr) {
             lv_indev_add_event_cb(touch, &Companion::OnTouchEvent, LV_EVENT_PRESSED, this);
+            lv_indev_add_event_cb(touch, &Companion::OnTouchEvent, LV_EVENT_PRESSING, this);
         } else {
             ESP_LOGW(kTag, "No touch input; petting disabled");
         }
@@ -225,156 +238,251 @@ public:
             esp_timer_start_periodic(tick_timer_, kTickUs);
         }
 
-        esp_timer_create_args_t pet_end = {};
-        pet_end.callback = [](void* arg) {
+        esp_timer_create_args_t face_end = {};
+        face_end.callback = [](void* arg) {
             auto* self = static_cast<Companion*>(arg);
-            Application::GetInstance().Schedule([self]() { self->EndPet(); });
+            Application::GetInstance().Schedule([self]() { self->EndFace(); });
         };
-        pet_end.arg = this;
-        pet_end.name = "beebo_pet";
-        esp_timer_create(&pet_end, &pet_timer_);
+        face_end.arg = this;
+        face_end.name = "beebo_face";
+        esp_timer_create(&face_end, &face_timer_);
 
+        esp_timer_create_args_t alarm = {};
+        alarm.callback = [](void* arg) {
+            auto* self = static_cast<Companion*>(arg);
+            Application::GetInstance().Schedule([self]() { self->OnTimerDone(); });
+        };
+        alarm.arg = this;
+        alarm.name = "beebo_timer";
+        esp_timer_create(&alarm, &user_timer_);
+
+        last_activity_us_ = esp_timer_get_time();
+        RegisterTools();
         ESP_LOGI(kTag, "Beebo companion started (bedtime %02d:00-%02d:00)", kBedHour, kWakeHour);
     }
 
 private:
     Pcf85063 rtc_;
     Qmi8658 imu_;
+    lv_indev_t* touch_ = nullptr;
     esp_timer_handle_t imu_timer_ = nullptr;
-    // IMU polling state (esp_timer task only).
-    bool have_prev_ = false;
-    int px_ = 0, py_ = 0, pz_ = 0;
-    int jolts_ = 0;
-    int64_t jolt_window_start_us_ = 0;
-    int64_t last_shake_us_ = 0;
-    // Main-task state.
-    int64_t last_talk_us_ = 0;
-    std::function<void()> wake_screen_;
     esp_timer_handle_t tick_timer_ = nullptr;
-    esp_timer_handle_t pet_timer_ = nullptr;
+    esp_timer_handle_t face_timer_ = nullptr;
+    esp_timer_handle_t user_timer_ = nullptr;
+    std::function<void()> wake_screen_;
 
+    // IMU polling state (esp_timer task only).
+    int shake_hits_ = 0;
+    int64_t shake_window_start_us_ = 0;
+    int64_t last_shake_us_ = 0;
+    std::atomic<int64_t> last_motion_us_{0};
+
+    // Touch state (LVGL task only).
+    lv_point_t press_start_{0, 0};
+    lv_point_t press_last_{0, 0};
+    int32_t press_travel_ = 0;
+    bool press_tickled_ = false;
+
+    // Main-task state.
     static inline std::atomic<bool> sntp_synced_{false};
     bool sntp_started_ = false;
     bool time_trusted_ = false;
     bool rtc_written_ = false;
     bool bedtime_known_ = false;
     bool bedtime_ = false;
-    bool petting_ = false;
+    bool face_hold_ = false;  // a timed reaction face is showing
     int64_t last_pet_us_ = 0;
-    int64_t rub_start_us_ = 0;
-    int rub_count_ = 0;
+    int64_t tap_window_start_us_ = 0;
+    int tap_count_ = 0;
+    int64_t last_talk_us_ = 0;
+    int64_t last_activity_us_ = 0;
+    int64_t last_checkin_us_ = 0;
+    std::string timer_label_;
+    int64_t timer_end_us_ = 0;
+
+    // Saved pet stats (NVS namespace "beebo").
+    int treats_ = 0;
+    int fullness_ = 70;      // 0..100, slowly drops while awake
+    int64_t last_hunger_tick_us_ = 0;
 
     static bool IsIdle() {
         return Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
     }
-
+    static bool IsSpeaking() {
+        return Application::GetInstance().GetDeviceState() == kDeviceStateSpeaking;
+    }
     static Display* GetDisplay() { return Board::GetInstance().GetDisplay(); }
 
-    // LVGL task context: only hand off to the main task.
-    static void OnTouchEvent(lv_event_t* e) {
-        auto* self = static_cast<Companion*>(lv_event_get_user_data(e));
-        Application::GetInstance().Schedule([self]() { self->OnPet(); });
+    bool CanTalk(int64_t now) const {
+        return IsIdle() && !bedtime_ && (last_talk_us_ == 0 || now - last_talk_us_ > kTalkCooldownUs);
     }
 
-    // esp_timer task: read the accelerometer and detect a vigorous shake.
+    // Start a short spoken reaction. The text is a stage direction the
+    // personality prompt knows how to answer.
+    void Say(const char* cue) {
+        last_talk_us_ = esp_timer_get_time();
+        Application::GetInstance().WakeWordInvoke(cue);
+    }
+
+    void HoldFace(const char* face, int64_t duration_us) {
+        GetDisplay()->SetEmotion(face);
+        face_hold_ = true;
+        if (face_timer_) {
+            esp_timer_stop(face_timer_);
+            esp_timer_start_once(face_timer_, duration_us);
+        }
+    }
+
+    void EndFace() {
+        face_hold_ = false;
+        if (IsIdle()) GetDisplay()->SetEmotion(bedtime_ ? "sleepy" : "neutral");
+    }
+
+    // ---- Saved state ----
+
+    void LoadState() {
+        Settings st("beebo", false);
+        treats_ = st.GetInt("treats", 0);
+        fullness_ = st.GetInt("fullness", 70);
+    }
+    void SaveState() {
+        Settings st("beebo", true);
+        st.SetInt("treats", treats_);
+        st.SetInt("fullness", fullness_);
+    }
+
+    // ---- Touch (LVGL task) ----
+
+    static void OnTouchEvent(lv_event_t* e) {
+        auto* self = static_cast<Companion*>(lv_event_get_user_data(e));
+        lv_indev_t* indev = lv_event_get_indev(e);
+        if (indev == nullptr) indev = self->touch_;
+        lv_point_t p = {0, 0};
+        if (indev) lv_indev_get_point(indev, &p);
+
+        if (lv_event_get_code(e) == LV_EVENT_PRESSED) {
+            self->press_start_ = self->press_last_ = p;
+            self->press_travel_ = 0;
+            self->press_tickled_ = false;
+            Application::GetInstance().Schedule([self]() { self->OnTap(); });
+            return;
+        }
+        // PRESSING: add up how far the finger has rubbed back and forth.
+        self->press_travel_ += abs(p.x - self->press_last_.x) + abs(p.y - self->press_last_.y);
+        self->press_last_ = p;
+        if (!self->press_tickled_ && self->press_travel_ > kRubTravelPx) {
+            self->press_tickled_ = true;
+            Application::GetInstance().Schedule([self]() { self->OnTickle(); });
+        }
+    }
+
+    // ---- IMU (esp_timer task) ----
+
     void PollImu() {
         int x, y, z;
         if (!imu_.ReadAccel(x, y, z)) return;
         int64_t now = esp_timer_get_time();
-        if (have_prev_) {
-            int delta = abs(x - px_) + abs(y - py_) + abs(z - pz_);
-            if (delta > kJoltMilliG) {
-                if (now - jolt_window_start_us_ > kShakeWindowUs) {
-                    jolt_window_start_us_ = now;
-                    jolts_ = 0;
-                }
-                if (++jolts_ >= kJoltsForShake && now - last_shake_us_ > kDizzyCooldownUs) {
-                    last_shake_us_ = now;
-                    jolts_ = 0;
-                    Application::GetInstance().Schedule([this]() { OnShake(); });
-                }
+        // Deviation of total acceleration from 1 g: near 0 at rest, large when shaken.
+        float mag = sqrtf((float)x * x + (float)y * y + (float)z * z);
+        int dev = (int)fabsf(mag - 1000.0f);
+        if (dev > kMotionMilliG) last_motion_us_ = now;
+        if (dev > kShakeMilliG) {
+            if (now - shake_window_start_us_ > kShakeWindowUs) {
+                shake_window_start_us_ = now;
+                shake_hits_ = 0;
+            }
+            if (++shake_hits_ >= kShakeHits && now - last_shake_us_ > kDizzyCooldownUs) {
+                last_shake_us_ = now;
+                shake_hits_ = 0;
+                Application::GetInstance().Schedule([this]() { OnShake(); });
             }
         }
-        px_ = x;
-        py_ = y;
-        pz_ = z;
-        have_prev_ = true;
     }
 
-    // ---- Main-task handlers ----
+    // ---- Reactions (main task) ----
 
-    void OnShake() {
+    void Touched() {
+        last_activity_us_ = esp_timer_get_time();
         if (wake_screen_) wake_screen_();
-        if (!IsIdle()) return;  // never interrupt a conversation
-        ESP_LOGI(kTag, "Shaken! Dizzy time");
-
-        GetDisplay()->SetEmotion("dizzy");
-        petting_ = true;  // reuse the timed-face logic to return to normal
-        if (pet_timer_) {
-            esp_timer_stop(pet_timer_);
-            esp_timer_start_once(pet_timer_, kDizzyShowUs);
-        }
-        if (bedtime_) return;  // quiet at night: just the face
-
-        Application::GetInstance().PlaySound(Lang::Sounds::OGG_VIBRATION);
-
-        // Every so often, let Beebo say something silly about it.
-        int64_t now = esp_timer_get_time();
-        if (last_talk_us_ == 0 || now - last_talk_us_ > kTalkCooldownUs) {
-            last_talk_us_ = now;
-            Application::GetInstance().WakeWordInvoke("(shakes you around really hard)");
-        }
     }
 
-    void OnPet() {
-        if (wake_screen_) wake_screen_();
-        if (!IsIdle()) return;  // never interrupt a conversation
-
+    void OnTap() {
+        Touched();
+        if (IsSpeaking()) return;  // don't fight the talking face
         int64_t now = esp_timer_get_time();
-        if (now - last_pet_us_ < kPetDebounceUs) return;
+        if (now - last_pet_us_ < kTapDebounceUs) return;
         last_pet_us_ = now;
 
-        if (now - rub_start_us_ > kRubWindowUs) {
-            rub_start_us_ = now;
-            rub_count_ = 0;
+        if (now - tap_window_start_us_ > kTapWindowUs) {
+            tap_window_start_us_ = now;
+            tap_count_ = 0;
         }
-        rub_count_++;
+        tap_count_++;
 
-        const char* face;
-        bool tickled = false;
-        if (bedtime_) {
-            face = "relaxed";  // sleepy contentment, no sound at night
-        } else {
-            // One tap = happy, quick taps = laughing, 3+ quick taps = tickled (giggles out loud).
-            face = rub_count_ >= 2 ? "laughing" : "happy";
-            tickled = rub_count_ >= 3;
-            if (!tickled) Application::GetInstance().PlaySound(Lang::Sounds::OGG_POPUP);
-        }
-        GetDisplay()->SetEmotion(face);
-
-        if (tickled && (last_talk_us_ == 0 || now - last_talk_us_ > kTalkCooldownUs)) {
-            last_talk_us_ = now;
-            rub_count_ = 0;
-            Application::GetInstance().WakeWordInvoke("(tickles you)");
+        if (tap_count_ >= kTapsForTickle) {
+            tap_count_ = 0;
+            OnTickle();
             return;
         }
-        petting_ = true;
+        if (bedtime_) {
+            HoldFace("relaxed", kPetShowUs);  // content and quiet at night
+            return;
+        }
+        HoldFace(tap_count_ >= 2 ? "laughing" : "happy", kPetShowUs);
+        if (IsIdle()) Application::GetInstance().PlaySound(Lang::Sounds::OGG_POPUP);
+    }
 
-        if (pet_timer_) {
-            esp_timer_stop(pet_timer_);
-            esp_timer_start_once(pet_timer_, kPetShowUs);
+    void OnTickle() {
+        Touched();
+        if (IsSpeaking()) return;
+        int64_t now = esp_timer_get_time();
+        if (bedtime_) {
+            HoldFace("relaxed", kPetShowUs);
+            return;
+        }
+        HoldFace("laughing", kPetShowUs + kPetShowUs);
+        if (CanTalk(now)) {
+            Say("(tickles you)");
+        } else if (IsIdle()) {
+            Application::GetInstance().PlaySound(Lang::Sounds::OGG_POPUP);
         }
     }
 
-    void EndPet() {
-        petting_ = false;
-        if (IsIdle()) {
-            GetDisplay()->SetEmotion(bedtime_ ? "sleepy" : "neutral");
+    void OnShake() {
+        Touched();
+        if (IsSpeaking()) return;
+        ESP_LOGI(kTag, "Shaken! Dizzy time");
+        HoldFace("dizzy", kDizzyShowUs);
+        if (bedtime_) return;  // quiet at night: just the face
+        int64_t now = esp_timer_get_time();
+        if (CanTalk(now)) {
+            Say("(shakes you around really hard)");
+        } else if (IsIdle()) {
+            Application::GetInstance().PlaySound(Lang::Sounds::OGG_VIBRATION);
         }
     }
+
+    void OnTimerDone() {
+        std::string label = timer_label_.empty() ? std::string("timer") : timer_label_;
+        timer_end_us_ = 0;
+        timer_label_.clear();
+        if (wake_screen_) wake_screen_();
+        HoldFace("surprised", kPetShowUs);
+        Application::GetInstance().PlaySound(Lang::Sounds::OGG_SUCCESS);
+        std::string cue = "(your " + label + " timer just finished)";
+        last_talk_us_ = esp_timer_get_time();
+        Application::GetInstance().WakeWordInvoke(cue);
+    }
+
+    // ---- Housekeeping every kTickUs (main task) ----
 
     void Tick() {
         int64_t now = esp_timer_get_time();
+
+        // Being carried around counts as activity for the boredom check-in.
+        int64_t moved = last_motion_us_.load();
+        if (moved > last_activity_us_) last_activity_us_ = moved;
+        if (!IsIdle()) last_activity_us_ = now;  // talking counts too
 
         // Internet time once the device is online (idle means connected and activated).
         if (!sntp_started_ && IsIdle()) {
@@ -385,13 +493,11 @@ private:
                 ESP_LOGI(kTag, "SNTP started");
             }
         }
-
         if (sntp_synced_ && !rtc_written_) {
             time_trusted_ = true;
             rtc_written_ = true;
             rtc_.Write(time(nullptr));
         }
-
         // Offline fallback: no internet time after a few minutes, trust the RTC.
         if (!time_trusted_ && now > kRtcFallbackUs) {
             time_t t;
@@ -403,6 +509,14 @@ private:
             }
         }
 
+        // Show a countdown while a timer runs.
+        if (timer_end_us_ > now) {
+            int left = (int)((timer_end_us_ - now) / 1000000);
+            char buf[48];
+            snprintf(buf, sizeof(buf), "%s %d:%02d", timer_label_.c_str(), left / 60, left % 60);
+            GetDisplay()->ShowNotification(buf, (int)(kTickUs / 1000) + 500);
+        }
+
         if (!time_trusted_) return;
 
         time_t t = time(nullptr);
@@ -411,12 +525,10 @@ private:
         bool should_sleep = kBedHour > kWakeHour
                                 ? (local.tm_hour >= kBedHour || local.tm_hour < kWakeHour)
                                 : (local.tm_hour >= kBedHour && local.tm_hour < kWakeHour);
-
         auto* backlight = Board::GetInstance().GetBacklight();
 
         if (!bedtime_known_) {
-            // First trusted reading after boot: adopt the state quietly (no chime).
-            bedtime_known_ = true;
+            bedtime_known_ = true;  // first reading after boot: adopt quietly
             bedtime_ = should_sleep;
         } else if (should_sleep && !bedtime_) {
             bedtime_ = true;
@@ -425,20 +537,195 @@ private:
             bedtime_ = false;
             ESP_LOGI(kTag, "Good morning");
             if (backlight) backlight->RestoreBrightness();
-            if (IsIdle() && !petting_) {
+            if (IsIdle() && !face_hold_) {
                 GetDisplay()->SetEmotion("happy");
                 Application::GetInstance().PlaySound(Lang::Sounds::OGG_SUCCESS);
+            }
+            last_activity_us_ = now;
+            return;
+        }
+
+        if (bedtime_) {
+            if (IsIdle() && !face_hold_) {
+                GetDisplay()->SetEmotion("sleepy");
+                if (backlight && backlight->brightness() > kBedtimeBrightness) {
+                    backlight->SetBrightness(kBedtimeBrightness);
+                }
             }
             return;
         }
 
-        // Keep the sleepy look applied while idle; conversations may change it.
-        if (bedtime_ && IsIdle() && !petting_) {
-            GetDisplay()->SetEmotion("sleepy");
-            if (backlight && backlight->brightness() > kBedtimeBrightness) {
-                backlight->SetBrightness(kBedtimeBrightness);
+        // Tummy slowly empties while awake (about 4 points an hour).
+        if (last_hunger_tick_us_ == 0) last_hunger_tick_us_ = now;
+        if (now - last_hunger_tick_us_ > kHungerStepUs) {
+            last_hunger_tick_us_ = now;
+            if (fullness_ > 0) {
+                fullness_--;
+                SaveState();
             }
         }
+
+        // Boredom check-in: sitting still and untouched for a long while.
+        if (IsIdle() && now - last_activity_us_ > kBoredAfterUs &&
+            (last_checkin_us_ == 0 || now - last_checkin_us_ > kCheckinBackoffUs)) {
+            last_checkin_us_ = now;
+            last_activity_us_ = now;
+            ESP_LOGI(kTag, "Boredom check-in");
+            if (wake_screen_) wake_screen_();
+            Say("(you have been sitting still for a long time and want Wade to come play)");
+        }
+    }
+
+    // ---- Tools the AI can use during a conversation ----
+
+    void RegisterTools() {
+        auto& mcp = McpServer::GetInstance();
+
+        mcp.AddTool(
+            "self.beebo.show_feeling",
+            "Show a feeling with Beebo's eyes for a few seconds. feeling: happy, laughing, "
+            "loving, sad, surprised, thinking, sleepy, dizzy, angry, winking or neutral.",
+            PropertyList({Property("feeling", kPropertyTypeString)}),
+            [this](const PropertyList& props) -> ReturnValue {
+                std::string f = props["feeling"].value<std::string>();
+                static const char* kOk[] = {"happy", "laughing", "loving", "sad", "surprised",
+                                            "thinking", "sleepy", "dizzy", "angry", "winking",
+                                            "neutral"};
+                for (auto* k : kOk) {
+                    if (f == k) {
+                        GetDisplay()->SetEmotion(k);
+                        return std::string("showing ") + k;
+                    }
+                }
+                return std::string("unknown feeling; use happy, laughing, loving, sad, surprised, "
+                                   "thinking, sleepy, dizzy, angry, winking or neutral");
+            });
+
+        mcp.AddTool(
+            "self.beebo.reward",
+            "Celebrate when Wade finishes a real-world mission or does something active, kind or "
+            "responsible (jumping jacks, cleaning up, finishing homework, playing outside). Beebo "
+            "does a happy dance and Wade earns one treat point, saved on Beebo. Returns the new "
+            "total. Only use it after Wade says he actually did it.",
+            PropertyList({Property("reason", kPropertyTypeString)}),
+            [this](const PropertyList& props) -> ReturnValue {
+                treats_++;
+                SaveState();
+                HoldFace("loving", kPetShowUs + kPetShowUs);
+                Application::GetInstance().PlaySound(Lang::Sounds::OGG_SUCCESS);
+                ESP_LOGI(kTag, "Reward: %s", props["reason"].value<std::string>().c_str());
+                return std::string("Wade now has ") + std::to_string(treats_) + " treat points";
+            });
+
+        mcp.AddTool(
+            "self.beebo.feed",
+            "Wade gives Beebo a pretend snack or meal. Fills Beebo's tummy (0 = starving, "
+            "100 = stuffed). Returns how full Beebo is now.",
+            PropertyList({Property("food", kPropertyTypeString)}),
+            [this](const PropertyList& props) -> ReturnValue {
+                fullness_ = fullness_ + 35 > 100 ? 100 : fullness_ + 35;
+                SaveState();
+                HoldFace("happy", kPetShowUs);
+                return std::string("Yum, ") + props["food"].value<std::string>() +
+                       "! Tummy is now " + std::to_string(fullness_) + "/100 full";
+            });
+
+        mcp.AddTool(
+            "self.beebo.get_status",
+            "Get Beebo's status: local time and date, whether it is bedtime, how full Beebo's "
+            "tummy is, Wade's treat points, any running timer, and battery level.",
+            PropertyList(),
+            [this](const PropertyList&) -> ReturnValue {
+                char when[48] = "unknown";
+                if (time_trusted_) {
+                    time_t t = time(nullptr);
+                    struct tm lt;
+                    localtime_r(&t, &lt);
+                    strftime(when, sizeof(when), "%A %B %d, %I:%M %p", &lt);
+                }
+                std::string out = std::string("time: ") + when;
+                out += bedtime_ ? "; it is bedtime" : "; awake time";
+                out += "; tummy " + std::to_string(fullness_) + "/100";
+                out += "; Wade's treat points " + std::to_string(treats_);
+                int64_t now = esp_timer_get_time();
+                if (timer_end_us_ > now) {
+                    out += "; timer '" + timer_label_ + "' has " +
+                           std::to_string((int)((timer_end_us_ - now) / 1000000)) + "s left";
+                }
+                int level = 0;
+                bool charging = false, discharging = false;
+                if (Board::GetInstance().GetBatteryLevel(level, charging, discharging)) {
+                    out += "; battery " + std::to_string(level) + "%";
+                    if (charging) out += " (charging)";
+                }
+                return out;
+            });
+
+        mcp.AddTool(
+            "self.beebo.timer_start",
+            "Start a countdown timer shown on Beebo's screen (for homework, chores, brushing "
+            "teeth, a game). Beebo chimes and says so when it ends. minutes 1-120, label is a "
+            "short name like 'homework'. Starting a new timer replaces the old one.",
+            PropertyList({Property("minutes", kPropertyTypeInteger, 1, 120),
+                          Property("label", kPropertyTypeString)}),
+            [this](const PropertyList& props) -> ReturnValue {
+                int minutes = props["minutes"].value<int>();
+                timer_label_ = props["label"].value<std::string>();
+                if (timer_label_.size() > 20) timer_label_.resize(20);
+                if (!user_timer_) return std::string("timer unavailable");
+                esp_timer_stop(user_timer_);
+                esp_timer_start_once(user_timer_, (uint64_t)minutes * 60 * 1000000ULL);
+                timer_end_us_ = esp_timer_get_time() + (int64_t)minutes * 60 * 1000000LL;
+                return std::to_string(minutes) + " minute " + timer_label_ + " timer started";
+            });
+
+        mcp.AddTool(
+            "self.beebo.timer_cancel", "Cancel the running countdown timer.", PropertyList(),
+            [this](const PropertyList&) -> ReturnValue {
+                if (user_timer_) esp_timer_stop(user_timer_);
+                timer_end_us_ = 0;
+                timer_label_.clear();
+                return std::string("timer cancelled");
+            });
+
+        mcp.AddTool(
+            "self.beebo.wishlist_add",
+            "Save a gift or shopping idea to Wade's wish list for Mom and Dad to look at later. "
+            "Never buys anything.",
+            PropertyList({Property("item", kPropertyTypeString)}),
+            [](const PropertyList& props) -> ReturnValue {
+                std::string item = props["item"].value<std::string>();
+                for (auto& c : item) {
+                    if (c == '\n') c = ' ';
+                }
+                if (item.size() > 60) item.resize(60);
+                Settings st("beebo", true);
+                std::string list = st.GetString("wish", "");
+                if (list.size() + item.size() > 1200) {
+                    return std::string("the wish list is full; ask Dad to clear it");
+                }
+                list += item + "\n";
+                st.SetString("wish", list);
+                return std::string("added '") + item + "' to Wade's wish list";
+            });
+
+        mcp.AddTool(
+            "self.beebo.wishlist_read", "Read Wade's saved wish list (one item per line).",
+            PropertyList(),
+            [](const PropertyList&) -> ReturnValue {
+                Settings st("beebo", false);
+                std::string list = st.GetString("wish", "");
+                return list.empty() ? std::string("the wish list is empty") : list;
+            });
+
+        mcp.AddTool(
+            "self.beebo.wishlist_clear",
+            "Erase Wade's whole wish list. Only when Mom or Dad asks for it.", PropertyList(),
+            [](const PropertyList&) -> ReturnValue {
+                Settings st("beebo", true);
+                st.SetString("wish", "");
+                return std::string("wish list cleared");
+            });
     }
 };
 
