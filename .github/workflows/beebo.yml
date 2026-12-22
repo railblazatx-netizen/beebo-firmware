@@ -54,7 +54,7 @@ jobs:
           # Update file: everything from 0x20000 on, so Wi-Fi/pairing (NVS) is kept.
           python3 -c "d=open('beebo-firmware-full.bin','rb').read(); open('beebo-update.bin','wb').write(d[0x20000:])"
           TAG="beebo-build-${{ github.run_number }}"
-          gh release create "$TAG" beebo-firmware.bin \
+          gh release create "$TAG" beebo-update.bin beebo-firmware-full.bin \
             --repo "${{ github.repository }}" \
             --target "${{ github.sha }}" \
             --title "Beebo build ${{ github.run_number }}" \
