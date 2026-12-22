@@ -12,6 +12,7 @@
 #include <esp_random.h>
 #include <lvgl.h>
 
+#include "application.h"
 #include "display/lcd_display.h"
 #include "lvgl_theme.h"
 #include "settings.h"
@@ -57,10 +58,7 @@ public:
         for (int i = 0; i < 2; i++) {
             Eye& e = eyes_[i];
             e.obj = MakeBox(root_, kCyan);
-            lv_obj_set_style_clip_corner(e.obj, true, 0);
-            lv_obj_set_style_shadow_width(e.obj, 18, 0);
-            lv_obj_set_style_shadow_color(e.obj, kCyan, 0);
-            lv_obj_set_style_shadow_opa(e.obj, LV_OPA_40, 0);
+            lv_obj_add_flag(e.obj, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
 
             e.lid = MakeBox(e.obj, lv_color_black());   // top eyelid (sad / angry)
             e.smile = MakeBox(e.obj, lv_color_black()); // bottom cut-out (happy "^")
@@ -83,7 +81,7 @@ public:
         Layout();
         next_blink_ms_ = lv_tick_get() + 1500;
         next_glance_ms_ = lv_tick_get() + 4000;
-        lv_timer_create(&EyesDisplay::OnFrame, 33, this);
+        lv_timer_create(&EyesDisplay::OnFrame, 50, this);
     }
 
     bool SetEmotion(const char* emotion) override {
@@ -107,6 +105,9 @@ private:
         int lid_angle = 0;  // tenths of a degree, 0 = no lid
         bool smile_on = false;
         bool closed = false;  // forced shut (wink / sleepy)
+        // Last values pushed to LVGL; only changes are sent, so a still face costs nothing.
+        int lx = -1, ly = -1, lw = -1, lh = -1, lr = -1;
+        int smile_key = -2, lid_key = -2, shine_key = -2;
     };
 
     static constexpr float kEyeW = 70;
@@ -145,7 +146,6 @@ private:
     void SetColor(lv_color_t c) {
         for (auto& e : eyes_) {
             lv_obj_set_style_bg_color(e.obj, c, 0);
-            lv_obj_set_style_shadow_color(e.obj, c, 0);
         }
         lv_obj_set_style_text_color(zzz_, c, 0);
     }
@@ -234,6 +234,12 @@ private:
     void Frame() {
         uint32_t now = lv_tick_get();
 
+        // Keep the CPU free for audio while Beebo is listening or talking:
+        // no glancing or bouncing then, only the occasional blink.
+        auto state = Application::GetInstance().GetDeviceState();
+        bool busy = state == kDeviceStateListening || state == kDeviceStateSpeaking ||
+                    state == kDeviceStateConnecting;
+
         // Blink every few seconds.
         bool blinking = false;
         if (can_blink_) {
@@ -252,7 +258,7 @@ private:
         }
 
         // Glance left/right now and then while idle-looking.
-        if (can_glance_) {
+        if (can_glance_ && !busy) {
             if (glance_end_ms_ == 0 && now >= next_glance_ms_) {
                 static const int kDirs[] = {-16, 16, -10, 10};
                 look_tx_ = kDirs[Rand(0, 3)];
@@ -265,13 +271,15 @@ private:
             }
         } else {
             glance_end_ms_ = 0;
+            look_tx_ = can_glance_ ? 0 : look_tx_;
+            look_ty_ = can_glance_ ? 0 : look_ty_;
         }
 
         look_x_ += (look_tx_ - look_x_) * 0.25f;
         look_y_ += (look_ty_ - look_y_) * 0.25f;
 
         float pulse = 0;
-        if (bounce_) {
+        if (bounce_ && !busy) {
             // Gentle 0..1..0 pulse with a ~0.8 s period.
             uint32_t p = now % 800;
             pulse = (p < 400 ? p : 800 - p) / 400.0f;
@@ -281,7 +289,7 @@ private:
             float th = e.tgt.h;
             float tw = e.tgt.w;
             if (e.closed || blinking) th = 8;
-            if (bounce_ && !e.closed) {
+            if (bounce_ && !busy && !e.closed) {
                 th -= 8 * pulse;
                 tw += 4 * pulse;
             }
@@ -302,43 +310,69 @@ private:
             float ex = (i == 0) ? cx - kGap / 2 - e.cur.w : cx + kGap / 2;
             int x = (int)(ex + look_x_);
             int y = (int)(cy - h / 2.0f + base_y_ + look_y_);
-            lv_obj_set_pos(e.obj, x, y);
-            lv_obj_set_size(e.obj, w, h);
-            lv_obj_set_style_radius(e.obj, h < 24 ? h / 2 : 28, 0);
+            int r = h < 24 ? h / 2 : 28;
+
+            if (x != e.lx || y != e.ly) {
+                lv_obj_set_pos(e.obj, x, y);
+                e.lx = x;
+                e.ly = y;
+            }
+            bool resized = (w != e.lw || h != e.lh);
+            if (resized) {
+                lv_obj_set_size(e.obj, w, h);
+                e.lw = w;
+                e.lh = h;
+            }
+            if (r != e.lr) {
+                lv_obj_set_style_radius(e.obj, r, 0);
+                e.lr = r;
+            }
 
             bool tiny = h < 30;
 
             // Happy "^" eyes: a black circle eats the bottom of the eye.
-            if (e.smile_on && !tiny) {
-                int d = (int)(w * 1.5f);
-                lv_obj_set_size(e.smile, d, d);
-                lv_obj_set_pos(e.smile, (w - d) / 2, (int)(h * 0.55f));
-                lv_obj_remove_flag(e.smile, LV_OBJ_FLAG_HIDDEN);
-            } else {
-                lv_obj_add_flag(e.smile, LV_OBJ_FLAG_HIDDEN);
+            int smile_key = (e.smile_on && !tiny) ? (w << 16 | h) : -1;
+            if (smile_key != e.smile_key) {
+                if (smile_key >= 0) {
+                    int d = (int)(w * 1.5f);
+                    lv_obj_set_size(e.smile, d, d);
+                    lv_obj_set_pos(e.smile, (w - d) / 2, (int)(h * 0.55f));
+                    lv_obj_remove_flag(e.smile, LV_OBJ_FLAG_HIDDEN);
+                } else {
+                    lv_obj_add_flag(e.smile, LV_OBJ_FLAG_HIDDEN);
+                }
+                e.smile_key = smile_key;
             }
 
             // Slanted top lid for sad / angry.
-            if (e.lid_angle != 0 && !tiny) {
-                int lw = w * 2, lh = h / 2;
-                lv_obj_set_size(e.lid, lw, lh);
-                lv_obj_set_pos(e.lid, (w - lw) / 2, -lh / 2);
-                lv_obj_set_style_transform_pivot_x(e.lid, lw / 2, 0);
-                lv_obj_set_style_transform_pivot_y(e.lid, lh, 0);
-                lv_obj_set_style_transform_rotation(e.lid, e.lid_angle, 0);
-                lv_obj_remove_flag(e.lid, LV_OBJ_FLAG_HIDDEN);
-            } else {
-                lv_obj_add_flag(e.lid, LV_OBJ_FLAG_HIDDEN);
+            int lid_key = (e.lid_angle != 0 && !tiny) ? ((w << 16 | h) ^ (e.lid_angle * 7919)) : -1;
+            if (lid_key != e.lid_key) {
+                if (lid_key != -1) {
+                    int lw = w * 2, lh = h / 2;
+                    lv_obj_set_size(e.lid, lw, lh);
+                    lv_obj_set_pos(e.lid, (w - lw) / 2, -lh / 2);
+                    lv_obj_set_style_transform_pivot_x(e.lid, lw / 2, 0);
+                    lv_obj_set_style_transform_pivot_y(e.lid, lh, 0);
+                    lv_obj_set_style_transform_rotation(e.lid, e.lid_angle, 0);
+                    lv_obj_remove_flag(e.lid, LV_OBJ_FLAG_HIDDEN);
+                } else {
+                    lv_obj_add_flag(e.lid, LV_OBJ_FLAG_HIDDEN);
+                }
+                e.lid_key = lid_key;
             }
 
             // Little sparkle in the upper corner of each eye.
-            if (!tiny && !e.smile_on) {
-                int s = w / 5;
-                lv_obj_set_size(e.shine, s, s);
-                lv_obj_set_pos(e.shine, w - s - 10, 12);
-                lv_obj_remove_flag(e.shine, LV_OBJ_FLAG_HIDDEN);
-            } else {
-                lv_obj_add_flag(e.shine, LV_OBJ_FLAG_HIDDEN);
+            int shine_key = (!tiny && !e.smile_on) ? w : -1;
+            if (shine_key != e.shine_key) {
+                if (shine_key >= 0) {
+                    int sz = w / 5;
+                    lv_obj_set_size(e.shine, sz, sz);
+                    lv_obj_set_pos(e.shine, w - sz - 10, 12);
+                    lv_obj_remove_flag(e.shine, LV_OBJ_FLAG_HIDDEN);
+                } else {
+                    lv_obj_add_flag(e.shine, LV_OBJ_FLAG_HIDDEN);
+                }
+                e.shine_key = shine_key;
             }
         }
     }
