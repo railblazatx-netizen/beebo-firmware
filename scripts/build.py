@@ -353,6 +353,24 @@ def _wake_word_sdkconfig_options(
         options.append("CONFIG_WAKE_WORD_DISABLED=y")
         return normalized, options, ["CONFIG_WAKE_WORD_DISABLED"]
 
+    # Beebo fork: "custom" uses the MultiNet phrase from the board's
+    # CONFIG_CUSTOM_WAKE_WORD (e.g. an English "hey bee bo").
+    if normalized == "custom":
+        if target not in _AFE_WAKE_WORD_TARGETS:
+            raise ValueError(f"Custom wake words need an AFE target, not {target}")
+        phrase = os.environ.get("CUSTOM_WAKE_WORD", "hey bee bo")
+        display = os.environ.get("CUSTOM_WAKE_WORD_DISPLAY", "Hey Beebo")
+        threshold = os.environ.get("CUSTOM_WAKE_WORD_THRESHOLD", "20")
+        options.extend((
+            "CONFIG_USE_CUSTOM_WAKE_WORD=y",
+            f'CONFIG_CUSTOM_WAKE_WORD="{phrase}"',
+            f'CONFIG_CUSTOM_WAKE_WORD_DISPLAY="{display}"',
+            f"CONFIG_CUSTOM_WAKE_WORD_THRESHOLD={threshold}",
+            "CONFIG_SR_MN_CN_NONE=y",
+            "CONFIG_SR_MN_EN_MULTINET7_QUANT=y",
+        ))
+        return normalized, options, ["CONFIG_USE_CUSTOM_WAKE_WORD"]
+
     if target not in _ESP_WAKE_WORD_TARGETS | _AFE_WAKE_WORD_TARGETS:
         raise ValueError(f"Wake-word selection is not supported for target {target}")
     if not _WAKE_WORD_MODEL_PATTERN.fullmatch(normalized):
