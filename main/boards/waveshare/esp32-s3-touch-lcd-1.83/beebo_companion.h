@@ -43,6 +43,13 @@ constexpr int64_t kPetShowUs = 3LL * 1000 * 1000;             // happy face for 
 constexpr int64_t kPetDebounceUs = 1200LL * 1000;             // ignore taps closer than 1.2 s
 constexpr int64_t kRubWindowUs = 4LL * 1000 * 1000;           // taps within 4 s count as a rub
 constexpr int64_t kRtcFallbackUs = 180LL * 1000 * 1000;       // use RTC if no internet time after 3 min
+constexpr int64_t kImuPeriodUs = 60LL * 1000;                 // read motion sensor ~16x per second
+constexpr int kJoltMilliG = 1500;                             // sample-to-sample change counted as a jolt
+constexpr int kJoltsForShake = 3;                             // jolts needed...
+constexpr int64_t kShakeWindowUs = 1200LL * 1000;             // ...within this window
+constexpr int64_t kDizzyCooldownUs = 4LL * 1000 * 1000;       // between dizzy faces
+constexpr int64_t kDizzyTalkCooldownUs = 30LL * 1000 * 1000;  // between spoken dizzy reactions
+constexpr int64_t kDizzyShowUs = 4LL * 1000 * 1000;           // dizzy face duration
 
 static const char* const kTag = "Beebo";
 
@@ -123,6 +130,62 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// QMI8658 6-axis IMU (accelerometer only). Same setup as the CyberVoCat board.
+// ---------------------------------------------------------------------------
+class Qmi8658 {
+public:
+    bool Init(i2c_master_bus_handle_t bus) {
+        if (bus == nullptr) return false;
+        for (uint8_t addr : {uint8_t{0x6B}, uint8_t{0x6A}}) {
+            if (i2c_master_probe(bus, addr, 50) != ESP_OK) continue;
+            i2c_device_config_t cfg = {};
+            cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+            cfg.device_address = addr;
+            cfg.scl_speed_hz = 400 * 1000;
+            if (i2c_master_bus_add_device(bus, &cfg, &dev_) != ESP_OK) {
+                dev_ = nullptr;
+                continue;
+            }
+            uint8_t id = 0;
+            if (Read(0x00, &id, 1) == ESP_OK && id == 0x05 &&
+                Write(0x02, 0x60) == ESP_OK &&   // auto-increment
+                Write(0x03, 0x25) == ESP_OK &&   // +/-8 g, 250 Hz
+                Write(0x08, 0x01) == ESP_OK) {   // accelerometer on
+                ESP_LOGI(kTag, "IMU found at 0x%02X", addr);
+                return true;
+            }
+            i2c_master_bus_rm_device(dev_);
+            dev_ = nullptr;
+        }
+        ESP_LOGW(kTag, "IMU not found; shake reactions disabled");
+        return false;
+    }
+
+    bool ok() const { return dev_ != nullptr; }
+
+    // Milli-g on each axis.
+    bool ReadAccel(int& x, int& y, int& z) {
+        uint8_t d[6];
+        if (!dev_ || Read(0x35, d, 6) != ESP_OK) return false;
+        auto v = [&](int i) { return (int)(int16_t)(d[i] | (d[i + 1] << 8)) * 1000 / 4096; };
+        x = v(0);
+        y = v(2);
+        z = v(4);
+        return true;
+    }
+
+private:
+    i2c_master_dev_handle_t dev_ = nullptr;
+    esp_err_t Read(uint8_t reg, uint8_t* data, size_t len) {
+        return i2c_master_transmit_receive(dev_, &reg, 1, data, len, 50);
+    }
+    esp_err_t Write(uint8_t reg, uint8_t value) {
+        uint8_t b[2] = {reg, value};
+        return i2c_master_transmit(dev_, b, 2, 50);
+    }
+};
+
+// ---------------------------------------------------------------------------
 // Companion behaviors.
 // ---------------------------------------------------------------------------
 class Companion {
@@ -134,6 +197,16 @@ public:
         tzset();
 
         rtc_.Init(bus);
+
+        if (imu_.Init(bus)) {
+            esp_timer_create_args_t imu = {};
+            imu.callback = [](void* arg) { static_cast<Companion*>(arg)->PollImu(); };
+            imu.arg = this;
+            imu.name = "beebo_imu";
+            if (esp_timer_create(&imu, &imu_timer_) == ESP_OK) {
+                esp_timer_start_periodic(imu_timer_, kImuPeriodUs);
+            }
+        }
 
         if (touch != nullptr) {
             lv_indev_add_event_cb(touch, &Companion::OnTouchEvent, LV_EVENT_PRESSED, this);
@@ -166,6 +239,16 @@ public:
 
 private:
     Pcf85063 rtc_;
+    Qmi8658 imu_;
+    esp_timer_handle_t imu_timer_ = nullptr;
+    // IMU polling state (esp_timer task only).
+    bool have_prev_ = false;
+    int px_ = 0, py_ = 0, pz_ = 0;
+    int jolts_ = 0;
+    int64_t jolt_window_start_us_ = 0;
+    int64_t last_shake_us_ = 0;
+    // Main-task state.
+    int64_t last_dizzy_talk_us_ = 0;
     std::function<void()> wake_screen_;
     esp_timer_handle_t tick_timer_ = nullptr;
     esp_timer_handle_t pet_timer_ = nullptr;
@@ -193,7 +276,55 @@ private:
         Application::GetInstance().Schedule([self]() { self->OnPet(); });
     }
 
+    // esp_timer task: read the accelerometer and detect a vigorous shake.
+    void PollImu() {
+        int x, y, z;
+        if (!imu_.ReadAccel(x, y, z)) return;
+        int64_t now = esp_timer_get_time();
+        if (have_prev_) {
+            int delta = abs(x - px_) + abs(y - py_) + abs(z - pz_);
+            if (delta > kJoltMilliG) {
+                if (now - jolt_window_start_us_ > kShakeWindowUs) {
+                    jolt_window_start_us_ = now;
+                    jolts_ = 0;
+                }
+                if (++jolts_ >= kJoltsForShake && now - last_shake_us_ > kDizzyCooldownUs) {
+                    last_shake_us_ = now;
+                    jolts_ = 0;
+                    Application::GetInstance().Schedule([this]() { OnShake(); });
+                }
+            }
+        }
+        px_ = x;
+        py_ = y;
+        pz_ = z;
+        have_prev_ = true;
+    }
+
     // ---- Main-task handlers ----
+
+    void OnShake() {
+        if (wake_screen_) wake_screen_();
+        if (!IsIdle()) return;  // never interrupt a conversation
+        ESP_LOGI(kTag, "Shaken! Dizzy time");
+
+        GetDisplay()->SetEmotion("dizzy");
+        petting_ = true;  // reuse the timed-face logic to return to normal
+        if (pet_timer_) {
+            esp_timer_stop(pet_timer_);
+            esp_timer_start_once(pet_timer_, kDizzyShowUs);
+        }
+        if (bedtime_) return;  // quiet at night: just the face
+
+        Application::GetInstance().PlaySound(Lang::Sounds::OGG_VIBRATION);
+
+        // Every so often, let Beebo say something silly about it.
+        int64_t now = esp_timer_get_time();
+        if (last_dizzy_talk_us_ == 0 || now - last_dizzy_talk_us_ > kDizzyTalkCooldownUs) {
+            last_dizzy_talk_us_ = now;
+            Application::GetInstance().WakeWordInvoke("(shakes you around really hard)");
+        }
+    }
 
     void OnPet() {
         if (wake_screen_) wake_screen_();

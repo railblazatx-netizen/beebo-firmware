@@ -7,6 +7,7 @@
 #ifndef BEEBO_EYES_H_
 #define BEEBO_EYES_H_
 
+#include <cmath>
 #include <cstring>
 
 #include <esp_random.h>
@@ -127,6 +128,8 @@ private:
     bool can_glance_ = true;
     bool can_blink_ = true;
     bool bounce_ = false;                    // gentle pulse (laughing / loving)
+    bool dizzy_ = false;                     // eyes spin in circles after a shake
+    uint32_t dizzy_start_ms_ = 0;
     uint32_t next_blink_ms_ = 0, blink_end_ms_ = 0;
     uint32_t next_glance_ms_ = 0, glance_end_ms_ = 0;
 
@@ -164,6 +167,7 @@ private:
         can_glance_ = true;
         can_blink_ = true;
         bounce_ = false;
+        dizzy_ = false;
 
         if (is("happy") || is("funny") || is("silly") || is("delicious") || is("kissy") ||
             is("confident") || is("cool")) {
@@ -203,6 +207,11 @@ private:
         } else if (is("winking")) {
             smile = true;
             wink = true;
+        } else if (is("dizzy")) {
+            size = {kEyeW - 8, kEyeW - 8};  // round eyes
+            can_glance_ = false;
+            dizzy_ = true;
+            dizzy_start_ms_ = lv_tick_get();
         } else if (is("sleepy")) {
             sleepy = true;
             base_y_ = 14;
@@ -275,7 +284,20 @@ private:
             look_ty_ = can_glance_ ? 0 : look_ty_;
         }
 
-        look_x_ += (look_tx_ - look_x_) * 0.25f;
+        // Dizzy: both eyes swirl in circles, slowing down over ~3.5 s.
+        if (dizzy_) {
+            float t = (now - dizzy_start_ms_) / 1000.0f;
+            if (t < 3.5f) {
+                float radius = 16.0f * (1.0f - t / 3.5f) + 4.0f;
+                float angle = t * 9.0f;
+                look_tx_ = radius * cosf(angle);
+                look_ty_ = radius * sinf(angle);
+            } else {
+                look_tx_ = look_ty_ = 0;
+            }
+        }
+
+        look_x_ += (look_tx_ - look_x_) * (dizzy_ ? 0.6f : 0.25f);
         look_y_ += (look_ty_ - look_y_) * 0.25f;
 
         float pulse = 0;
