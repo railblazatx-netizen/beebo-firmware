@@ -48,7 +48,7 @@ constexpr int kJoltMilliG = 1500;                             // sample-to-sampl
 constexpr int kJoltsForShake = 3;                             // jolts needed...
 constexpr int64_t kShakeWindowUs = 1200LL * 1000;             // ...within this window
 constexpr int64_t kDizzyCooldownUs = 4LL * 1000 * 1000;       // between dizzy faces
-constexpr int64_t kDizzyTalkCooldownUs = 30LL * 1000 * 1000;  // between spoken dizzy reactions
+constexpr int64_t kTalkCooldownUs = 30LL * 1000 * 1000;       // between spoken tickle/dizzy reactions
 constexpr int64_t kDizzyShowUs = 4LL * 1000 * 1000;           // dizzy face duration
 
 static const char* const kTag = "Beebo";
@@ -248,7 +248,7 @@ private:
     int64_t jolt_window_start_us_ = 0;
     int64_t last_shake_us_ = 0;
     // Main-task state.
-    int64_t last_dizzy_talk_us_ = 0;
+    int64_t last_talk_us_ = 0;
     std::function<void()> wake_screen_;
     esp_timer_handle_t tick_timer_ = nullptr;
     esp_timer_handle_t pet_timer_ = nullptr;
@@ -320,8 +320,8 @@ private:
 
         // Every so often, let Beebo say something silly about it.
         int64_t now = esp_timer_get_time();
-        if (last_dizzy_talk_us_ == 0 || now - last_dizzy_talk_us_ > kDizzyTalkCooldownUs) {
-            last_dizzy_talk_us_ = now;
+        if (last_talk_us_ == 0 || now - last_talk_us_ > kTalkCooldownUs) {
+            last_talk_us_ = now;
             Application::GetInstance().WakeWordInvoke("(shakes you around really hard)");
         }
     }
@@ -341,13 +341,23 @@ private:
         rub_count_++;
 
         const char* face;
+        bool tickled = false;
         if (bedtime_) {
             face = "relaxed";  // sleepy contentment, no sound at night
         } else {
-            face = rub_count_ >= 3 ? "loving" : (rub_count_ == 2 ? "laughing" : "happy");
-            Application::GetInstance().PlaySound(Lang::Sounds::OGG_POPUP);
+            // One tap = happy, quick taps = laughing, 3+ quick taps = tickled (giggles out loud).
+            face = rub_count_ >= 2 ? "laughing" : "happy";
+            tickled = rub_count_ >= 3;
+            if (!tickled) Application::GetInstance().PlaySound(Lang::Sounds::OGG_POPUP);
         }
         GetDisplay()->SetEmotion(face);
+
+        if (tickled && (last_talk_us_ == 0 || now - last_talk_us_ > kTalkCooldownUs)) {
+            last_talk_us_ = now;
+            rub_count_ = 0;
+            Application::GetInstance().WakeWordInvoke("(tickles you)");
+            return;
+        }
         petting_ = true;
 
         if (pet_timer_) {
