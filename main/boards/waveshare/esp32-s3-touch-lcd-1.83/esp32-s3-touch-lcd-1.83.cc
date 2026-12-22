@@ -15,6 +15,7 @@
 #include <driver/i2c_master.h>
 #include <driver/spi_master.h>
 #include "settings.h"
+#include "beebo_companion.h"
 
 #include <esp_lcd_touch_cst816s.h>
 #include <esp_lvgl_port.h>
@@ -58,6 +59,8 @@ private:
     Button boot_button_;
     Display* display_;
     PowerSaveTimer* power_save_timer_;
+    lv_indev_t* touch_indev_ = nullptr;
+    beebo::Companion companion_;
 
     void InitializePowerSaveTimer() {
         power_save_timer_ = new PowerSaveTimer(-1, 60, 300);
@@ -187,7 +190,7 @@ private:
             .disp = lv_display_get_default(),
             .handle = tp,
         };
-        lvgl_port_add_touch(&touch_cfg);
+        touch_indev_ = lvgl_port_add_touch(&touch_cfg);
         ESP_LOGI(TAG, "Touch panel initialized successfully");
     }
 
@@ -214,6 +217,7 @@ public:
         InitializeButtons();
         InitializeTools();
         GetBacklight()->RestoreBrightness();
+        companion_.Start(i2c_bus_, touch_indev_, [this]() { power_save_timer_->WakeUp(); });
     }
 
     virtual AudioCodec* GetAudioCodec() override {

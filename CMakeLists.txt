@@ -9,5 +9,6 @@ include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 # "Trim" the build. Include the minimal set of components, main, and anything it depends on.
 idf_build_set_property(MINIMAL_BUILD ON)
 
-set(PROJECT_VER "2.6.0")
+# Beebo fork: high version so xiaozhi.me OTA never replaces custom firmware with stock.
+set(PROJECT_VER "9.0.1")
 project(xiaozhi)

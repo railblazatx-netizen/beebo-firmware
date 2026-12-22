@@ -1,0 +1,37 @@
+name: Build Beebo firmware
+
+# Builds only Beebo's board (Waveshare ESP32-S3-Touch-LCD-1.83) whenever the
+# beebo branch changes. Download the result from the run's "Artifacts" box and
+# flash merged-binary.bin at address 0x0.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - beebo
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Beebo (ESP32-S3-Touch-LCD-1.83)
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:release-v6.1
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Build
+        shell: bash
+        run: |
+          source "$IDF_PATH/export.sh"
+          python scripts/build.py waveshare/esp32-s3-touch-lcd-1.83 --name esp32-s3-touch-lcd-1.83
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v7
+        with:
+          name: beebo-firmware-${{ github.sha }}
+          path: build/merged-binary.bin
+          if-no-files-found: error
