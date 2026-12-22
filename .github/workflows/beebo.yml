@@ -50,10 +50,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          mv merged-binary.bin beebo-firmware.bin
+          mv merged-binary.bin beebo-firmware-full.bin
+          # Update file: everything from 0x20000 on, so Wi-Fi/pairing (NVS) is kept.
+          python3 -c "d=open('beebo-firmware-full.bin','rb').read(); open('beebo-update.bin','wb').write(d[0x20000:])"
           TAG="beebo-build-${{ github.run_number }}"
           gh release create "$TAG" beebo-firmware.bin \
             --repo "${{ github.repository }}" \
             --target "${{ github.sha }}" \
             --title "Beebo build ${{ github.run_number }}" \
-            --notes "Flash beebo-firmware.bin at address 0x0 (Erase Flash first only if told to)."
+            --notes "Normal update: flash beebo-update.bin at 0x20000 (keeps Wi-Fi). Full reset: flash beebo-firmware-full.bin at 0x0."
