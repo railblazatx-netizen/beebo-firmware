@@ -11,7 +11,7 @@ on:
       - beebo
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -35,3 +35,25 @@ jobs:
           name: beebo-firmware-${{ github.sha }}
           path: build/merged-binary.bin
           if-no-files-found: error
+
+  release:
+    name: Publish firmware file
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build
+        uses: actions/download-artifact@v7
+        with:
+          name: beebo-firmware-${{ github.sha }}
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mv merged-binary.bin beebo-firmware.bin
+          TAG="beebo-build-${{ github.run_number }}"
+          gh release create "$TAG" beebo-firmware.bin \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --title "Beebo build ${{ github.run_number }}" \
+            --notes "Flash beebo-firmware.bin at address 0x0 (Erase Flash first only if told to)."
