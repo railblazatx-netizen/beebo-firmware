@@ -198,8 +198,8 @@ public:
 
         mcp.AddTool(
             "self.music.spotify_choose_speaker",
-            "Choose which Spotify speaker or device Beebo plays music on from now on. name: part "
-            "of the device name from spotify_speakers.",
+            "Choose the only Spotify device Beebo plays music on from now on (Dad wants Wade's "
+            "Android tablet). name: part of the device name from spotify_speakers.",
             PropertyList({Property("name", kPropertyTypeString)}),
             [this](const PropertyList& props) -> ReturnValue {
                 speaker_ = props["name"].value<std::string>();
@@ -324,6 +324,13 @@ private:
             if (!first) first = d;
             if (cJSON_IsTrue(cJSON_GetObjectItem(d, "is_active")) && !active) active = d;
             if (!speaker_.empty() && !fav && strcasestr(n->valuestring, speaker_.c_str())) fav = d;
+        }
+        // With a favorite chosen, play only there (never on someone else's phone or speaker).
+        if (!speaker_.empty() && !fav) {
+            cJSON_Delete(root);
+            err = "Wade's " + speaker_ + " isn't showing up in Spotify. Open the Spotify app on it "
+                  "(logged in to Dad's account), then ask again";
+            return false;
         }
         cJSON* pick = fav ? fav : (active ? active : first);
         if (pick) {
