@@ -459,7 +459,8 @@ private:
         std::string out;
         cJSON* root = cJSON_Parse(body.c_str());
         cJSON* d = nullptr;
-        cJSON_ArrayForEach(d, root ? cJSON_GetObjectItem(root, "devices") : nullptr) {
+        cJSON* list = root ? cJSON_GetObjectItem(root, "devices") : nullptr;
+        cJSON_ArrayForEach(d, list) {
             cJSON* n = cJSON_GetObjectItem(d, "name");
             if (!cJSON_IsString(n)) continue;
             out += std::string(out.empty() ? "" : ", ") + n->valuestring;

@@ -682,7 +682,7 @@ private:
 
     void UpdateTheme(const struct tm& lt) {
         if (eyes_ == nullptr) return;
-        eyes_->SetTheme(theme_override_ >= 0 ? theme_override_ : ThemeForDate(lt));
+        eyes_->SetHolidayTheme(theme_override_ >= 0 ? theme_override_ : ThemeForDate(lt));
     }
 
     // ---- Notes / to-do helpers (one item per line in NVS) ----

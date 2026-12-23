@@ -109,7 +109,7 @@ public:
     Toys& toys() { return toys_; }
 
     // ---- Holiday / season themes ----
-    enum Theme {
+    enum HolidayTheme {
         kThemeNone = 0, kThemeChristmas, kThemeWinter, kThemeNewYear, kThemeValentine,
         kThemeStPatrick, kThemeEaster, kThemeJuly4, kThemeHalloween, kThemeThanksgiving
     };
@@ -119,7 +119,7 @@ public:
                                              "halloween", "thanksgiving"};
         return (t >= 0 && t <= kThemeThanksgiving) ? kNames[t] : "normal";
     }
-    void SetTheme(int theme) {
+    void SetHolidayTheme(int theme) {
         if (root_ == nullptr || theme == theme_) return;
         DisplayLockGuard lock(this);
         theme_ = theme;
