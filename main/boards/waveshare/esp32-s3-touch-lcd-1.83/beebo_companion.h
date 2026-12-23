@@ -34,6 +34,8 @@
 #include "display.h"
 #include "mcp_server.h"
 #include "settings.h"
+#include "beebo_eyes.h"
+#include "beebo_spotify.h"
 
 namespace beebo {
 
@@ -60,6 +62,10 @@ constexpr int64_t kHungerStepUs = 15LL * 60 * 1000000;        // tummy -1 every 
 constexpr int64_t kDizzyCooldownUs = 4LL * 1000 * 1000;       // between dizzy faces
 constexpr int64_t kTalkCooldownUs = 30LL * 1000 * 1000;       // between spoken tickle/dizzy reactions
 constexpr int64_t kDizzyShowUs = 4LL * 1000 * 1000;           // dizzy face duration
+constexpr uint32_t kToyHoldMs = 1200;                          // hold finger still this long = toys
+// "Message Dad" goes through ntfy.sh. The private topic name is entered on Beebo's setup
+// page (saved in NVS "beebo"/"ntfy"), never in the source code.
+constexpr int kMaxMessagesPerDay = 15;
 
 static const char* const kTag = "Beebo";
 
@@ -201,8 +207,10 @@ private:
 class Companion {
 public:
     // wake_screen: called on every touch/motion so the screen leaves power-save.
-    void Start(i2c_master_bus_handle_t bus, lv_indev_t* touch, std::function<void()> wake_screen) {
+    void Start(i2c_master_bus_handle_t bus, lv_indev_t* touch, EyesDisplay* eyes,
+               std::function<void()> wake_screen) {
         wake_screen_ = std::move(wake_screen);
+        eyes_ = eyes;
         setenv("TZ", kTimeZone, 1);
         tzset();
 
@@ -223,6 +231,7 @@ public:
         if (touch != nullptr) {
             lv_indev_add_event_cb(touch, &Companion::OnTouchEvent, LV_EVENT_PRESSED, this);
             lv_indev_add_event_cb(touch, &Companion::OnTouchEvent, LV_EVENT_PRESSING, this);
+            lv_indev_add_event_cb(touch, &Companion::OnTouchEvent, LV_EVENT_RELEASED, this);
         } else {
             ESP_LOGW(kTag, "No touch input; petting disabled");
         }
@@ -258,6 +267,7 @@ public:
 
         last_activity_us_ = esp_timer_get_time();
         RegisterTools();
+        spotify_.Register();
         ESP_LOGI(kTag, "Beebo companion started (bedtime %02d:00-%02d:00)", kBedHour, kWakeHour);
     }
 
@@ -270,6 +280,12 @@ private:
     esp_timer_handle_t face_timer_ = nullptr;
     esp_timer_handle_t user_timer_ = nullptr;
     std::function<void()> wake_screen_;
+    EyesDisplay* eyes_ = nullptr;
+    Spotify spotify_;
+    int theme_override_ = -1;  // -1 = pick by date
+    int64_t last_message_us_ = 0;
+    int messages_today_ = 0;
+    int message_day_ = -1;
 
     // IMU polling state (esp_timer task only).
     int shake_hits_ = 0;
@@ -282,6 +298,8 @@ private:
     lv_point_t press_last_{0, 0};
     int32_t press_travel_ = 0;
     bool press_tickled_ = false;
+    uint32_t press_ms_ = 0;
+    bool press_opened_toys_ = false;
 
     // Main-task state.
     static inline std::atomic<bool> sntp_synced_{false};
@@ -289,7 +307,7 @@ private:
     bool time_trusted_ = false;
     bool rtc_written_ = false;
     bool bedtime_known_ = false;
-    bool bedtime_ = false;
+    std::atomic<bool> bedtime_{false};
     bool face_hold_ = false;  // a timed reaction face is showing
     int64_t last_pet_us_ = 0;
     int64_t tap_window_start_us_ = 0;
@@ -360,7 +378,33 @@ private:
         lv_point_t p = {0, 0};
         if (indev) lv_indev_get_point(indev, &p);
 
-        if (lv_event_get_code(e) == LV_EVENT_PRESSED) {
+        lv_event_code_t code = lv_event_get_code(e);
+        EyesDisplay* eyes = self->eyes_;
+
+        // Toy mode: the toys get every touch.
+        if (eyes && eyes->ToysActive()) {
+            Toys& toys = eyes->toys();
+            if (code == LV_EVENT_PRESSED) {
+                Application::GetInstance().Schedule([self]() { self->Touched(); });
+                if (self->press_opened_toys_) return;  // same press that opened them
+                toys.OnPress(p);
+            } else if (code == LV_EVENT_PRESSING) {
+                if (self->press_opened_toys_) return;
+                if (toys.OnPressing(p)) toys.Close();  // long still hold = back to eyes
+            } else {
+                self->press_opened_toys_ = false;
+                toys.OnRelease();
+            }
+            return;
+        }
+        if (code == LV_EVENT_RELEASED) {
+            self->press_opened_toys_ = false;
+            return;
+        }
+
+        if (code == LV_EVENT_PRESSED) {
+            self->press_ms_ = lv_tick_get();
+            self->press_opened_toys_ = false;
             self->press_start_ = self->press_last_ = p;
             self->press_travel_ = 0;
             self->press_tickled_ = false;
@@ -370,6 +414,13 @@ private:
         // PRESSING: add up how far the finger has rubbed back and forth.
         self->press_travel_ += abs(p.x - self->press_last_.x) + abs(p.y - self->press_last_.y);
         self->press_last_ = p;
+        // Holding a finger still opens the fidget toys (not at bedtime).
+        if (eyes && !self->press_tickled_ && self->press_travel_ < 25 && !self->bedtime_ &&
+            lv_tick_get() - self->press_ms_ > kToyHoldMs) {
+            self->press_opened_toys_ = true;
+            eyes->toys().Open(-1);
+            return;
+        }
         if (!self->press_tickled_ && self->press_travel_ > kRubTravelPx) {
             self->press_tickled_ = true;
             Application::GetInstance().Schedule([self]() { self->OnTickle(); });
@@ -385,6 +436,8 @@ private:
         // Deviation of total acceleration from 1 g: near 0 at rest, large when shaken.
         float mag = sqrtf((float)x * x + (float)y * y + (float)z * z);
         int dev = (int)fabsf(mag - 1000.0f);
+        g_accel_x = x;
+        g_accel_y = y;
         if (dev > kMotionMilliG) last_motion_us_ = now;
         if (dev > kShakeMilliG) {
             if (now - shake_window_start_us_ > kShakeWindowUs) {
@@ -545,6 +598,9 @@ private:
             return;
         }
 
+        UpdateTheme(local);
+        if (bedtime_ && eyes_ && eyes_->ToysActive()) eyes_->CloseToys();
+
         if (bedtime_) {
             if (IsIdle() && !face_hold_) {
                 GetDisplay()->SetEmotion("sleepy");
@@ -576,10 +632,272 @@ private:
         }
     }
 
+    // ---- Holiday and season themes ----
+
+    static int EasterDayOfYear(int y, int& mon, int& day) {
+        int a = y % 19, b = y / 100, c = y % 100, d = b / 4, e = b % 4;
+        int f = (b + 8) / 25, g = (b - f + 1) / 3, h = (19 * a + b - d - g + 15) % 30;
+        int i = c / 4, k = c % 4, l = (32 + 2 * e + 2 * i - h - k) % 7;
+        int m = (a + 11 * h + 22 * l) / 451;
+        mon = (h + l - 7 * m + 114) / 31;  // 3 = March, 4 = April
+        day = ((h + l - 7 * m + 114) % 31) + 1;
+        return 0;
+    }
+
+    static int ThemeForDate(const struct tm& lt) {
+        int mon = lt.tm_mon + 1, day = lt.tm_mday;
+        auto doy = [&lt](int m, int d) {
+            struct tm t = {};
+            t.tm_year = lt.tm_year;
+            t.tm_mon = m - 1;
+            t.tm_mday = d;
+            t.tm_hour = 12;
+            mktime(&t);
+            return t.tm_yday;
+        };
+        int today = lt.tm_yday;
+        if ((mon == 12 && day == 31) || (mon == 1 && day == 1)) return EyesDisplay::kThemeNewYear;
+        if (mon == 12 && day <= 30) return EyesDisplay::kThemeChristmas;
+        if (mon == 2 && day >= 7 && day <= 14) return EyesDisplay::kThemeValentine;
+        if (mon == 1 || mon == 2) return EyesDisplay::kThemeWinter;
+        if (mon == 3 && day >= 14 && day <= 17) return EyesDisplay::kThemeStPatrick;
+        int em, ed;
+        EasterDayOfYear(lt.tm_year + 1900, em, ed);
+        int easter = doy(em, ed);
+        if (today >= easter - 7 && today <= easter) return EyesDisplay::kThemeEaster;
+        if (mon == 7 && day <= 4) return EyesDisplay::kThemeJuly4;
+        if (mon == 10 && day >= 15) return EyesDisplay::kThemeHalloween;
+        if (mon == 11) {
+            struct tm nov1 = {};
+            nov1.tm_year = lt.tm_year;
+            nov1.tm_mon = 10;
+            nov1.tm_mday = 1;
+            nov1.tm_hour = 12;
+            mktime(&nov1);
+            int thanks = 1 + (4 - nov1.tm_wday + 7) % 7 + 21;
+            if (day >= thanks - 3 && day <= thanks + 1) return EyesDisplay::kThemeThanksgiving;
+        }
+        return EyesDisplay::kThemeNone;
+    }
+
+    void UpdateTheme(const struct tm& lt) {
+        if (eyes_ == nullptr) return;
+        eyes_->SetTheme(theme_override_ >= 0 ? theme_override_ : ThemeForDate(lt));
+    }
+
+    // ---- Notes / to-do helpers (one item per line in NVS) ----
+
+    static std::string CleanItem(std::string item, size_t max_len = 80) {
+        for (auto& c : item) {
+            if (c == '\n' || c == '\r') c = ' ';
+        }
+        if (item.size() > max_len) item.resize(max_len);
+        return item;
+    }
+
+    static std::string NumberedList(const std::string& list) {
+        std::string out;
+        int n = 0;
+        size_t pos = 0;
+        while (pos < list.size()) {
+            size_t nl = list.find('\n', pos);
+            if (nl == std::string::npos) nl = list.size();
+            if (nl > pos) out += std::to_string(++n) + ". " + list.substr(pos, nl - pos) + "\n";
+            pos = nl + 1;
+        }
+        return out;
+    }
+
+    static ReturnValue ListAdd(const char* key, const std::string& raw, const char* what) {
+        std::string item = CleanItem(raw);
+        if (item.empty()) return std::string("nothing to add");
+        Settings st("beebo", true);
+        std::string list = st.GetString(key, "");
+        if (list.size() + item.size() > 1500) return std::string("the ") + what + " is full";
+        list += item + "\n";
+        st.SetString(key, list);
+        return std::string("added to the ") + what + ": " + item;
+    }
+
+    static ReturnValue ListRemove(const char* key, int number, const char* what) {
+        Settings st("beebo", true);
+        std::string list = st.GetString(key, ""), out, removed;
+        int n = 0;
+        size_t pos = 0;
+        while (pos < list.size()) {
+            size_t nl = list.find('\n', pos);
+            if (nl == std::string::npos) nl = list.size();
+            if (nl > pos) {
+                std::string line = list.substr(pos, nl - pos);
+                if (++n == number) {
+                    removed = line;
+                } else {
+                    out += line + "\n";
+                }
+            }
+            pos = nl + 1;
+        }
+        if (removed.empty()) return std::string("there is no number ") + std::to_string(number);
+        st.SetString(key, out);
+        return std::string("checked off from the ") + what + ": " + removed;
+    }
+
+    ReturnValue MessageDad(const std::string& raw) {
+        int64_t now = esp_timer_get_time();
+        time_t t = time(nullptr);
+        struct tm lt;
+        localtime_r(&t, &lt);
+        if (lt.tm_yday != message_day_) {
+            message_day_ = lt.tm_yday;
+            messages_today_ = 0;
+        }
+        if (last_message_us_ != 0 && now - last_message_us_ < 60LL * 1000000) {
+            return std::string("just sent one; wait a minute before sending another");
+        }
+        if (messages_today_ >= kMaxMessagesPerDay) {
+            return std::string("that's enough messages for today; tell Dad in person");
+        }
+        std::string topic;
+        {
+            Settings st("beebo", false);
+            topic = st.GetString("ntfy", "");
+        }
+        if (topic.empty()) {
+            return std::string("messages to Dad aren't set up yet; ask Dad to say 'Hey Beebo, "
+                               "open your setup page'");
+        }
+        std::string text = CleanItem(raw, 200);
+        if (text.empty()) return std::string("what should the message say?");
+        auto http = Board::GetInstance().GetNetwork()->CreateHttp(3);
+        http->SetTimeout(8000);
+        http->SetHeader("Title", "Message from Wade (via Beebo)");
+        http->SetHeader("Tags", "dog");
+        http->SetHeader("Content-Type", "text/plain");
+        http->SetContent(std::string(text));
+        if (auto opened = http->Open("POST", "https://ntfy.sh/" + UrlEncode(topic));
+            !opened) {
+            return std::string("couldn't send the message right now");
+        }
+        auto status = http->GetStatusCode();
+        http->Close();
+        if (!status || *status != 200) return std::string("couldn't send the message right now");
+        last_message_us_ = now;
+        messages_today_++;
+        return std::string("sent to Dad's phone: ") + text;
+    }
+
     // ---- Tools the AI can use during a conversation ----
 
     void RegisterTools() {
         auto& mcp = McpServer::GetInstance();
+
+        mcp.AddTool(
+            "self.beebo.toys",
+            "Open or close Beebo's fidget toys on his screen. toy: spinner, strings, cradle "
+            "(Newton's cradle), ball (tilt to roll it), joy (Joy the wiener dog), clock, or close. "
+            "Wade can also hold a finger still on the screen to open them. Not at bedtime.",
+            PropertyList({Property("toy", kPropertyTypeString)}),
+            [this](const PropertyList& props) -> ReturnValue {
+                if (eyes_ == nullptr) return std::string("toys unavailable");
+                std::string toy = props["toy"].value<std::string>();
+                for (auto& c : toy) c = (char)tolower((unsigned char)c);
+                if (toy == "close" || toy == "off" || toy == "eyes") {
+                    eyes_->CloseToys();
+                    return std::string("toys closed");
+                }
+                if (bedtime_) return std::string("it's bedtime, no toys now");
+                static const char* kKeys[] = {"spin", "string", "cradle", "ball", "joy", "clock"};
+                int kind = 0;
+                for (int i = 0; i < Toys::kCount; i++) {
+                    if (toy.find(kKeys[i]) != std::string::npos) kind = i;
+                }
+                eyes_->OpenToys(kind);
+                return std::string("opened the ") + Toys::Name(kind) +
+                       " toy. Tap the bottom of the screen to switch toys, hold still to close.";
+            });
+
+        mcp.AddTool(
+            "self.beebo.set_theme",
+            "Change Beebo's eye colors for fun. theme: auto (follows the holidays and seasons), "
+            "normal, christmas, winter, new year, valentine, st patrick, easter, july 4th, "
+            "halloween or thanksgiving.",
+            PropertyList({Property("theme", kPropertyTypeString)}),
+            [this](const PropertyList& props) -> ReturnValue {
+                std::string want = props["theme"].value<std::string>();
+                for (auto& c : want) c = (char)tolower((unsigned char)c);
+                if (want == "auto") {
+                    theme_override_ = -1;
+                } else {
+                    theme_override_ = -2;
+                    for (int i = 0; i <= EyesDisplay::kThemeThanksgiving; i++) {
+                        if (want.find(EyesDisplay::ThemeName(i)) != std::string::npos ||
+                            (i == EyesDisplay::kThemeJuly4 && want.find("july") != std::string::npos)) {
+                            theme_override_ = i;
+                        }
+                    }
+                    if (theme_override_ == -2) {
+                        theme_override_ = -1;
+                        return std::string("unknown theme");
+                    }
+                }
+                time_t t = time(nullptr);
+                struct tm lt;
+                localtime_r(&t, &lt);
+                UpdateTheme(lt);
+                return std::string("theme set to ") + want;
+            });
+
+        mcp.AddTool(
+            "self.beebo.notes_add", "Save a note for Wade (an idea, a reminder, something to remember).",
+            PropertyList({Property("note", kPropertyTypeString)}),
+            [](const PropertyList& props) -> ReturnValue {
+                return ListAdd("notes", props["note"].value<std::string>(), "notes");
+            });
+        mcp.AddTool(
+            "self.beebo.notes_read", "Read Wade's saved notes (numbered).", PropertyList(),
+            [](const PropertyList&) -> ReturnValue {
+                Settings st("beebo", false);
+                std::string l = NumberedList(st.GetString("notes", ""));
+                return l.empty() ? std::string("no notes yet") : l;
+            });
+        mcp.AddTool(
+            "self.beebo.notes_delete", "Delete one of Wade's notes by its number.",
+            PropertyList({Property("number", kPropertyTypeInteger, 1, 100)}),
+            [](const PropertyList& props) -> ReturnValue {
+                return ListRemove("notes", props["number"].value<int>(), "notes");
+            });
+
+        mcp.AddTool(
+            "self.beebo.todo_add",
+            "Add something to Wade's to-do list (weekend plans, chores, things to do).",
+            PropertyList({Property("item", kPropertyTypeString)}),
+            [](const PropertyList& props) -> ReturnValue {
+                return ListAdd("todo", props["item"].value<std::string>(), "to-do list");
+            });
+        mcp.AddTool(
+            "self.beebo.todo_read", "Read Wade's to-do list (numbered).", PropertyList(),
+            [](const PropertyList&) -> ReturnValue {
+                Settings st("beebo", false);
+                std::string l = NumberedList(st.GetString("todo", ""));
+                return l.empty() ? std::string("the to-do list is empty") : l;
+            });
+        mcp.AddTool(
+            "self.beebo.todo_done",
+            "Check off (remove) a finished item from Wade's to-do list by its number. Consider a "
+            "reward if it was a chore or something active.",
+            PropertyList({Property("number", kPropertyTypeInteger, 1, 100)}),
+            [](const PropertyList& props) -> ReturnValue {
+                return ListRemove("todo", props["number"].value<int>(), "to-do list");
+            });
+
+        mcp.AddTool(
+            "self.beebo.message_dad",
+            "Send a short text message from Wade to Dad's phone, e.g. 'Can we go to the park "
+            "later?'. Only when Wade asks to tell or message Dad. Say exactly what was sent.",
+            PropertyList({Property("message", kPropertyTypeString)}),
+            [this](const PropertyList& props) -> ReturnValue {
+                return MessageDad(props["message"].value<std::string>());
+            });
 
         mcp.AddTool(
             "self.beebo.show_feeling",

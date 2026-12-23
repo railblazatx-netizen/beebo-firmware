@@ -218,7 +218,8 @@ public:
         InitializeButtons();
         InitializeTools();
         GetBacklight()->RestoreBrightness();
-        companion_.Start(i2c_bus_, touch_indev_, [this]() { power_save_timer_->WakeUp(); });
+        companion_.Start(i2c_bus_, touch_indev_, static_cast<beebo::EyesDisplay*>(display_),
+                         [this]() { power_save_timer_->WakeUp(); });
     }
 
     virtual AudioCodec* GetAudioCodec() override {
