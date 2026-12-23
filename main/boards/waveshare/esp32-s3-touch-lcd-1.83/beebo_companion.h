@@ -297,6 +297,15 @@ private:
     int alarm_fired_yday_ = -1;
     std::atomic<bool> song_playing_{false};
     std::atomic<bool> song_stop_{false};
+
+    // Joy the pet: decay bookkeeping and reminders.
+    int64_t last_joy_step_us_ = 0;
+    int64_t last_joy_save_us_ = 0;
+    int last_saved_joy_[4] = {-1, -1, -1, -1};
+    int64_t last_joy_nudge_us_ = 0;
+    // "Did you know" tips so Wade finds everything Beebo can do.
+    int64_t last_tip_us_ = 0;
+    int tip_index_ = 0;
     esp_timer_handle_t song_timer_ = nullptr;
 
     // IMU polling state (esp_timer task only).
@@ -377,6 +386,121 @@ private:
         alarm_hour_ = st.GetInt("alarm_h", 7);
         alarm_min_ = st.GetInt("alarm_m", 0);
         alarm_mode_ = st.GetInt("alarm_mode", 2);
+        tip_index_ = st.GetInt("tip_idx", 0);
+        g_joy.food = st.GetInt("joy_food", 70);
+        g_joy.fun = st.GetInt("joy_fun", 70);
+        g_joy.energy = st.GetInt("joy_energy", 80);
+        g_joy.sleeping = st.GetInt("joy_sleep", 0) != 0;
+        g_joy.care_points = st.GetInt("joy_care", 0);
+        joy_saved_epoch_ = st.GetInt("joy_epoch", 0);
+    }
+    int joy_saved_epoch_ = 0;
+
+    void SaveJoy(bool force = false) {
+        int now_vals[4] = {g_joy.food, g_joy.fun, g_joy.energy, g_joy.sleeping ? 1 : 0};
+        bool changed = false;
+        for (int i = 0; i < 4; i++) changed |= now_vals[i] != last_saved_joy_[i];
+        if (!changed && !force) return;
+        for (int i = 0; i < 4; i++) last_saved_joy_[i] = now_vals[i];
+        Settings st("beebo", true);
+        st.SetInt("joy_food", now_vals[0]);
+        st.SetInt("joy_fun", now_vals[1]);
+        st.SetInt("joy_energy", now_vals[2]);
+        st.SetInt("joy_sleep", now_vals[3]);
+        st.SetInt("joy_care", g_joy.care_points);
+        st.SetInt("joy_epoch", (int)time(nullptr));
+    }
+
+    // Joy's needs change with time: awake she gets hungry, bored and tired;
+    // asleep (her nap, or Beebo's bedtime) she rests and gets hungry slowly.
+    void StepJoy(int minutes, bool night) {
+        static int acc_food = 0, acc_fun = 0, acc_energy = 0;
+        bool resting = night || g_joy.sleeping;
+        acc_food += minutes;
+        acc_fun += night ? 0 : minutes;
+        acc_energy += minutes;
+        int food_every = resting ? 45 : 20, fun_every = 15, energy_every = resting ? 3 : 30;
+        while (acc_food >= food_every) { acc_food -= food_every; JoyPet::Add(g_joy.food, -1); }
+        while (acc_fun >= fun_every) { acc_fun -= fun_every; JoyPet::Add(g_joy.fun, -1); }
+        while (acc_energy >= energy_every) {
+            acc_energy -= energy_every;
+            JoyPet::Add(g_joy.energy, resting ? 1 : -1);
+        }
+        // A rested nap ends by itself in the daytime.
+        if (g_joy.sleeping && !night && g_joy.energy >= 95) g_joy.sleeping = false;
+    }
+
+    // Catch up on time that passed while Beebo was switched off (gently:
+    // never drops a need below 15 that way).
+    void CatchUpJoy() {
+        if (joy_saved_epoch_ <= 0) return;
+        int mins = (int)((time(nullptr) - joy_saved_epoch_) / 60);
+        joy_saved_epoch_ = 0;
+        if (mins <= 0) return;
+        if (mins > 3 * 24 * 60) mins = 3 * 24 * 60;
+        int f = g_joy.food, u = g_joy.fun;
+        StepJoy(mins, false);
+        if (g_joy.food < 15) g_joy.food = f < 15 ? f : 15;
+        if (g_joy.fun < 15) g_joy.fun = u < 15 ? u : 15;
+    }
+
+    static const char* NextTip(int i) {
+        static const char* const kTips[] = {
+            "if he holds a finger still on your screen for a second, your fidget toys open",
+            "your toys have a fidget spinner he can flick, and guitar strings he can strum with a finger",
+            "your toys have a Newton's cradle: pull the end ball and let go",
+            "the tilt ball game: tilt you to roll the ball into the green ring and hold it there; it gets harder each level",
+            "Joy, your wiener dog friend, lives in your toys and needs him to feed her, play fetch and let her nap",
+            "he can pet Joy by rubbing her on the screen, and tap her to make her jump",
+            "you have a clock in your toys that counts down to the next holiday",
+            "he can ask you to play a song on his tablet, like 'Hey Beebo, play Jingle Bell Rock'",
+            "he can ask you to set a timer for anything, like 10 minutes of reading",
+            "you can keep notes for him and a weekend to-do list",
+            "he can ask you to send Dad a message, like 'tell Dad I finished my homework'",
+            "you have a wake-up alarm that plays Dad's song, 'Eyes Open Wide', and he can ask you to change the time",
+            "he can earn treats from you for doing active things and keep a wish list",
+            "he can ask you for a joke, a fun fact, kid news, or what movies are coming out",
+            "he can ask you to change your eye colors, like Halloween eyes or Christmas eyes",
+        };
+        constexpr int n = sizeof(kTips) / sizeof(kTips[0]);
+        return kTips[((i % n) + n) % n];
+    }
+
+    // Occasionally, right after Wade has been playing with Beebo (so someone is
+    // there to hear it), mention one feature he might not know about yet.
+    void MaybeTip(int64_t now) {
+        if (!CanTalk(now) || bedtime_ || (eyes_ && eyes_->ToysActive())) return;
+        int64_t since_touch = now - last_activity_us_;
+        bool just_played = since_touch > 20LL * 1000000 && since_touch < 3LL * 60 * 1000000;
+        if (!just_played) return;
+        if (last_tip_us_ != 0 && now - last_tip_us_ < 150LL * 60 * 1000000) return;  // 2.5 hours
+        last_tip_us_ = now;
+        char cue[300];
+        snprintf(cue, sizeof(cue),
+                 "(tip time: in one short, excited sentence of your own, tell Wade that %s)",
+                 NextTip(tip_index_));
+        tip_index_++;
+        Settings st("beebo", true);
+        st.SetInt("tip_idx", tip_index_);
+        Say(cue);
+    }
+
+    // If Joy really needs something, Beebo asks Wade to help her (every few hours at most).
+    void MaybeJoyNudge(int64_t now) {
+        if (!CanTalk(now) || bedtime_ || (eyes_ && eyes_->ToysActive())) return;
+        if (last_joy_nudge_us_ != 0 && now - last_joy_nudge_us_ < 3LL * 3600 * 1000000) return;
+        const char* need = nullptr;
+        if (g_joy.food < 25) need = "hungry";
+        else if (g_joy.fun < 25) need = "bored and wants to play fetch";
+        if (need == nullptr) return;
+        // Only when someone has been around recently.
+        if (now - last_activity_us_ > 20LL * 60 * 1000000) return;
+        last_joy_nudge_us_ = now;
+        char cue[220];
+        snprintf(cue, sizeof(cue),
+                 "(Joy, your wiener dog friend in your toys, is %s. In one new sentence ask Wade to "
+                 "help her; he can hold a finger on your screen to open the toys)", need);
+        Say(cue);
     }
     void SaveAlarm() {
         Settings st("beebo", true);
@@ -644,6 +768,17 @@ private:
                                 ? (local.tm_hour >= kBedHour || local.tm_hour < kWakeHour)
                                 : (local.tm_hour >= kBedHour && local.tm_hour < kWakeHour);
         auto* backlight = Board::GetInstance().GetBacklight();
+        CatchUpJoy();
+        if (last_joy_step_us_ == 0) last_joy_step_us_ = now;
+        if (now - last_joy_step_us_ >= 60LL * 1000000) {
+            int mins = (int)((now - last_joy_step_us_) / (60LL * 1000000));
+            last_joy_step_us_ += mins * 60LL * 1000000;
+            StepJoy(mins, should_sleep);
+        }
+        if (now - last_joy_save_us_ > 5LL * 60 * 1000000) {
+            last_joy_save_us_ = now;
+            SaveJoy();
+        }
         CheckAlarm(local);
         // Up early with the alarm: stay awake for the rest of the morning.
         if (alarm_fired_yday_ == local.tm_yday && local.tm_hour < kWakeHour) should_sleep = false;
@@ -688,6 +823,9 @@ private:
                 SaveState();
             }
         }
+
+        MaybeJoyNudge(now);
+        MaybeTip(now);
 
         // Boredom check-in: sitting still and untouched for a long while.
         if (IsIdle() && now - last_activity_us_ > kBoredAfterUs &&
@@ -956,6 +1094,39 @@ private:
             PropertyList({Property("number", kPropertyTypeInteger, 1, 100)}),
             [](const PropertyList& props) -> ReturnValue {
                 return ListRemove("todo", props["number"].value<int>(), "to-do list");
+            });
+
+        mcp.AddTool(
+            "self.beebo.joy_status",
+            "Check on Joy, Beebo's blonde wiener dog pet who lives in his toys: her food, fun and "
+            "energy (0-100) and mood. Wade looks after her on the screen (Feed, Play fetch, Nap, "
+            "petting).",
+            PropertyList(), [](const PropertyList&) -> ReturnValue {
+                char buf[160];
+                snprintf(buf, sizeof(buf), "Joy is %s. food %d, fun %d, energy %d, care points %d",
+                         g_joy.Mood(), g_joy.food.load(), g_joy.fun.load(), g_joy.energy.load(),
+                         g_joy.care_points.load());
+                return std::string(buf);
+            });
+
+        mcp.AddTool(
+            "self.beebo.joy_care",
+            "When Wade asks you to look after Joy by voice. action: feed, play or nap. Feeding on "
+            "the screen is more fun, so suggest that too.",
+            PropertyList({Property("action", kPropertyTypeString)}),
+            [this](const PropertyList& props) -> ReturnValue {
+                std::string a = props["action"].value<std::string>();
+                if (a.find("feed") != std::string::npos || a.find("food") != std::string::npos) {
+                    g_joy.Feed(15);
+                } else if (a.find("nap") != std::string::npos || a.find("sleep") != std::string::npos) {
+                    g_joy.sleeping = true;
+                } else {
+                    if (g_joy.energy < 10) return std::string("Joy is too tired to play; she needs a nap");
+                    g_joy.sleeping = false;
+                    g_joy.Play(10, 4);
+                }
+                SaveJoy(true);
+                return std::string("done. Joy is now ") + g_joy.Mood();
             });
 
         mcp.AddTool(

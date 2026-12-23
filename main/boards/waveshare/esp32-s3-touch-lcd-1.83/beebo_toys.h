@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <string>
 
@@ -22,6 +23,7 @@
 
 #include "application.h"
 #include "assets/lang_config.h"
+#include "beebo_joy.h"
 
 namespace beebo {
 
@@ -296,10 +298,7 @@ private:
                 break;
             }
             case kJoy:
-                if (by_ == 0) {
-                    bvy_ = -320;
-                    Sound();
-                }
+                JoyPress(p);
                 break;
             default: break;
         }
@@ -326,6 +325,9 @@ private:
                         Sound(70);
                     }
                 }
+                break;
+            case kJoy:
+                JoyDrag(to);
                 break;
             case kCradle: {
                 if (!grab_) break;
@@ -550,28 +552,156 @@ private:
         }
     }
 
-    // ---------------- Joy the wiener dog ----------------
-    // bx_ = x of her back end, by_ = jump height (0 = on the ground).
-    int Ground() const { return nav_y_ - 40; }
+    // ---------------- Joy the wiener dog (pet) ----------------
+    // Layout: mood line, three need bars, Joy walking on the floor, and a row
+    // of Feed / Play / Nap buttons above the toy switcher.
+    // o_: 0-3 legs, 4 body, 5 tail, 6 head, 7 snout, 8 nose, 9 eye, 10 ear,
+    //     11 zzz, 12 bone, 13 ball, 14 heart, 15 mood, 16-18 bar fills,
+    //     19-21 bar backs, 22-24 bar labels, 25-27 buttons, 28-30 button labels, 31 floor.
+    int Ground() const { return nav_y_ - 64; }
+    int BtnY() const { return nav_y_ - 40; }
+    uint32_t fetch_until_ms_ = 0, feed_until_ms_ = 0, heart_until_ms_ = 0, last_pet_ms_ = 0;
+    uint32_t joy_msg_until_ms_ = 0;
+    int pet_strokes_ = 0, fetches_ = 0;
+    float ball_x_ = 0;
+    int last_bar_[3] = {-1, -1, -1};
+    char last_mood_[40] = "";
+
     void BuildJoy() {
-        Label("Joy", 40, kBlonde);
-        o_[20] = Box(stage_, 0, Ground() + 22, w_, 3, lv_color_hex(0x2A3A4A), 1);  // floor
-        for (int i = 0; i < 4; i++) o_[i] = Box(stage_, 0, 0, 9, 18, kBlondeDark, 4);  // legs
-        o_[4] = Box(stage_, 0, 0, 120, 34, kBlonde, 17);           // long body
-        o_[5] = Box(stage_, 0, 0, 22, 6, kBlondeDark, 3);          // tail
-        o_[6] = Box(stage_, 0, 0, 44, 40, kBlonde, 20);            // head
-        o_[7] = Box(stage_, 0, 0, 20, 12, kBlonde, 6);             // snout
-        o_[8] = Box(stage_, 0, 0, 8, 7, lv_color_hex(0x3A2A1A), 4);  // nose
-        o_[9] = Box(stage_, 0, 0, 6, 8, lv_color_black(), 3);      // eye
-        o_[10] = Box(stage_, 0, 0, 16, 28, kBlondeDark, 8);        // floppy ear
-        bx_ = -60;
+        static const char* kBar[3] = {"Food", "Fun", "Energy"};
+        static const uint32_t kBarColor[3] = {0xFFB84E, 0xFF5FA8, 0x38E1FF};
+        for (int i = 0; i < 3; i++) {
+            int y = 58 + i * 18;
+            o_[22 + i] = lv_label_create(stage_);
+            lv_label_set_text(o_[22 + i], kBar[i]);
+            lv_obj_set_style_text_color(o_[22 + i], lv_color_hex(0x9FB3C8), 0);
+            lv_obj_set_pos(o_[22 + i], 14, y - 3);
+            o_[19 + i] = Box(stage_, 80, y, 140, 10, lv_color_hex(0x1A2633), 5);
+            o_[16 + i] = Box(stage_, 80, y, 70, 10, lv_color_hex(kBarColor[i]), 5);
+            last_bar_[i] = -1;
+        }
+        o_[15] = Label("Joy", 32, kBlonde);
+        last_mood_[0] = 0;
+        o_[31] = Box(stage_, 0, Ground() + 22, w_, 3, lv_color_hex(0x2A3A4A), 1);  // floor
+        o_[13] = Circle(-40, Ground() + 12, 9, lv_color_hex(0x6BFF8A));             // ball
+        for (int i = 0; i < 4; i++) o_[i] = Box(stage_, 0, 0, 9, 18, kBlondeDark, 4);
+        o_[4] = Box(stage_, 0, 0, 120, 34, kBlonde, 17);
+        o_[5] = Box(stage_, 0, 0, 22, 6, kBlondeDark, 3);
+        o_[6] = Box(stage_, 0, 0, 44, 40, kBlonde, 20);
+        o_[7] = Box(stage_, 0, 0, 20, 12, kBlonde, 6);
+        o_[8] = Box(stage_, 0, 0, 8, 7, lv_color_hex(0x3A2A1A), 4);
+        o_[9] = Box(stage_, 0, 0, 6, 8, lv_color_black(), 3);
+        o_[10] = Box(stage_, 0, 0, 16, 28, kBlondeDark, 8);
+        o_[11] = lv_label_create(stage_);
+        lv_label_set_text(o_[11], "z Z");
+        lv_obj_set_style_text_color(o_[11], lv_color_white(), 0);
+        o_[12] = Box(stage_, 0, 0, 22, 9, lv_color_hex(0xF2EAD8), 4);  // bone
+        o_[14] = Circle(0, 0, 6, kPink);                                // heart puff
+        static const char* kBtn[3] = {"Feed", "Play", "Nap"};
+        for (int i = 0; i < 3; i++) {
+            int bw = (w_ - 32) / 3;
+            o_[25 + i] = Box(stage_, 8 + i * (bw + 8), BtnY(), bw, 34, lv_color_hex(0x1A2633), 12);
+            o_[28 + i] = lv_label_create(o_[25 + i]);
+            lv_label_set_text(o_[28 + i], kBtn[i]);
+            lv_obj_set_style_text_color(o_[28 + i], lv_color_white(), 0);
+            lv_obj_center(o_[28 + i]);
+        }
+        bx_ = 20;
         by_ = 0;
         bvy_ = 0;
         ph_[0] = 0;
+        fetch_until_ms_ = feed_until_ms_ = heart_until_ms_ = joy_msg_until_ms_ = 0;
+        fetches_ = pet_strokes_ = 0;
     }
+
+    void JoyMessage(const char* text, uint32_t ms = 2500) {
+        lv_label_set_text(o_[15], text);
+        snprintf(last_mood_, sizeof(last_mood_), "%s", text);
+        joy_msg_until_ms_ = lv_tick_get() + ms;
+    }
+
+    bool OnJoy(lv_point_t p) const {
+        int x = (int)bx_, y = Ground() - 20 + (int)by_;
+        return p.x > x - 20 && p.x < x + 165 && p.y > y - 30 && p.y < y + 50;
+    }
+
+    void JoyPress(lv_point_t p) {
+        uint32_t now = lv_tick_get();
+        if (p.y >= BtnY() - 4) {  // button row
+            int b = p.x * 3 / w_;
+            if (b == 0) {  // Feed
+                if (g_joy.food >= 95) {
+                    JoyMessage("Joy is full!");
+                } else {
+                    g_joy.Feed(25);
+                    feed_until_ms_ = now + 1800;
+                    if (g_joy.sleeping) g_joy.sleeping = false;
+                    JoyMessage("Yum! Thank you!");
+                    Sound(0);
+                }
+            } else if (b == 1) {  // Play fetch
+                if (g_joy.sleeping) {
+                    g_joy.sleeping = false;
+                    JoyMessage("Joy woke up!");
+                } else if (g_joy.energy < 10) {
+                    JoyMessage("Too tired... let her nap");
+                } else {
+                    fetch_until_ms_ = now + 9000;
+                    fetches_ = 0;
+                    ball_x_ = bx_ + 210;
+                    JoyMessage("Fetch!");
+                    Sound(0);
+                }
+            } else {  // Nap
+                g_joy.sleeping = !g_joy.sleeping;
+                fetch_until_ms_ = 0;
+                JoyMessage(g_joy.sleeping ? "Night night, Joy" : "Good morning, Joy!");
+            }
+            return;
+        }
+        if (OnJoy(p)) {
+            if (g_joy.sleeping) {
+                g_joy.sleeping = false;
+                JoyMessage("Joy woke up!");
+            } else if (by_ == 0 && bvy_ == 0) {
+                bvy_ = -320;  // jump!
+                g_joy.Play(3, 1);
+                Sound();
+            }
+        }
+    }
+
+    void JoyDrag(lv_point_t p) {
+        uint32_t now = lv_tick_get();
+        if (!OnJoy(p) || g_joy.sleeping || now - last_pet_ms_ < 350) return;
+        last_pet_ms_ = now;
+        if (++pet_strokes_ % 3 == 0) g_joy.Play(2, 0);  // petting makes her happy
+        heart_until_ms_ = now + 700;
+    }
+
     void StepJoy(float dt) {
-        bx_ += 45 * dt;
-        if (bx_ > w_ + 10) bx_ = -190;
+        uint32_t now = lv_tick_get();
+        bool sleeping = g_joy.sleeping;
+        bool fetching = now < fetch_until_ms_;
+        float speed = sleeping ? 0 : (fetching ? 150 : (g_joy.energy < 20 ? 22 : 45));
+
+        if (fetching) {
+            // Chase the ball; each catch throws it again.
+            if (bx_ + 150 >= ball_x_) {
+                fetches_++;
+                g_joy.Play(6, 2);
+                ball_x_ = bx_ + 220;
+                Sound(150);
+            }
+        } else if (fetch_until_ms_ != 0) {
+            fetch_until_ms_ = 0;
+            JoyMessage(fetches_ > 0 ? "That was fun!" : "Maybe later");
+        }
+        bx_ += speed * dt;
+        if (bx_ > w_ + 10) {
+            bx_ = -190;
+            if (fetching) ball_x_ = bx_ + 220;
+        }
         if (by_ < 0 || bvy_ != 0) {
             bvy_ += 900 * dt;
             by_ += bvy_ * dt;
@@ -580,21 +710,62 @@ private:
                 bvy_ = 0;
             }
         }
-        ph_[0] += dt * 10;
-        int x = (int)bx_, y = Ground() - 20 + (int)by_;
-        int step = (int)(3 * sinf(ph_[0]));
+        if (speed > 0) ph_[0] += dt * speed / 4.5f;
+        int x = (int)bx_, y = Ground() - 20 + (int)by_ + (sleeping ? 12 : 0);
+        int step = sleeping ? 0 : (int)(3 * sinf(ph_[0]));
         int legx[4] = {x + 10, x + 26, x + 84, x + 100};
         for (int i = 0; i < 4; i++) {
             int lift = (i % 2 == 0) ? step : -step;
             lv_obj_set_pos(o_[i], legx[i], y + 26 - (lift > 0 ? lift : 0));
         }
         lv_obj_set_pos(o_[4], x, y);
-        lv_obj_set_pos(o_[5], x - 16, y + 6 + (int)(3 * sinf(ph_[0] * 1.7f)));
-        lv_obj_set_pos(o_[6], x + 104, y - 20);
-        lv_obj_set_pos(o_[7], x + 140, y - 4);
-        lv_obj_set_pos(o_[8], x + 155, y - 4);
-        lv_obj_set_pos(o_[9], x + 128, y - 10);
-        lv_obj_set_pos(o_[10], x + 106, y - 12);
+        lv_obj_set_pos(o_[5], x - 16, y + 6 + (sleeping ? 0 : (int)(3 * sinf(ph_[0] * 1.7f))));
+        lv_obj_set_pos(o_[6], x + 104, y - 20 + (sleeping ? 10 : 0));
+        lv_obj_set_pos(o_[7], x + 140, y - 4 + (sleeping ? 10 : 0));
+        lv_obj_set_pos(o_[8], x + 155, y - 4 + (sleeping ? 10 : 0));
+        lv_obj_set_pos(o_[9], x + 128, y - 10 + (sleeping ? 12 : 0));
+        lv_obj_set_size(o_[9], 6, sleeping ? 2 : 8);  // closed eyes when napping
+        lv_obj_set_pos(o_[10], x + 106, y - 12 + (sleeping ? 10 : 0));
+
+        // zzz while napping
+        if (sleeping) {
+            lv_obj_remove_flag(o_[11], LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_pos(o_[11], x + 150, y - 40 - (int)((now / 60) % 20));
+        } else {
+            lv_obj_add_flag(o_[11], LV_OBJ_FLAG_HIDDEN);
+        }
+        // bone in her mouth while eating
+        if (now < feed_until_ms_) {
+            lv_obj_remove_flag(o_[12], LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_pos(o_[12], x + 150, y + 6);
+        } else {
+            lv_obj_add_flag(o_[12], LV_OBJ_FLAG_HIDDEN);
+        }
+        // ball while playing fetch
+        Move(o_[13], fetching ? ball_x_ : -40, Ground() + 12, 9);
+        // pink puff when petted
+        if (now < heart_until_ms_) {
+            lv_obj_remove_flag(o_[14], LV_OBJ_FLAG_HIDDEN);
+            Move(o_[14], x + 125, y - 40 - (heart_until_ms_ - now) / -40.0f, 6);
+        } else {
+            lv_obj_add_flag(o_[14], LV_OBJ_FLAG_HIDDEN);
+        }
+
+        // Need bars (only redrawn when a value changes).
+        int vals[3] = {g_joy.food, g_joy.fun, g_joy.energy};
+        for (int i = 0; i < 3; i++) {
+            if (vals[i] == last_bar_[i]) continue;
+            last_bar_[i] = vals[i];
+            lv_obj_set_width(o_[16 + i], 4 + vals[i] * 136 / 100);
+            lv_obj_set_style_bg_opa(o_[16 + i], vals[i] < 25 && (now / 500) % 2 ? LV_OPA_50 : LV_OPA_COVER, 0);
+        }
+        if (now > joy_msg_until_ms_) {
+            const char* mood = g_joy.MoodLine();
+            if (strcmp(mood, last_mood_) != 0) {
+                snprintf(last_mood_, sizeof(last_mood_), "%s", mood);
+                lv_label_set_text(o_[15], mood);
+            }
+        }
     }
 
     // ---------------- Clock ----------------
