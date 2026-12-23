@@ -36,6 +36,10 @@
 #include "settings.h"
 #include "beebo_eyes.h"
 #include "beebo_spotify.h"
+#include "beebo_wake_song.h"
+
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
 namespace beebo {
 
@@ -287,6 +291,13 @@ private:
     int messages_today_ = 0;
     int message_day_ = -1;
 
+    // Wake-up alarm: plays Dad's song. Mode 0 off, 1 every day, 2 weekdays, 3 weekends.
+    int alarm_hour_ = 7, alarm_min_ = 0, alarm_mode_ = 2;
+    int alarm_fired_yday_ = -1;
+    std::atomic<bool> song_playing_{false};
+    std::atomic<bool> song_stop_{false};
+    esp_timer_handle_t song_timer_ = nullptr;
+
     // IMU polling state (esp_timer task only).
     int shake_hits_ = 0;
     int64_t shake_window_start_us_ = 0;
@@ -362,6 +373,61 @@ private:
         Settings st("beebo", false);
         treats_ = st.GetInt("treats", 0);
         fullness_ = st.GetInt("fullness", 70);
+        alarm_hour_ = st.GetInt("alarm_h", 7);
+        alarm_min_ = st.GetInt("alarm_m", 0);
+        alarm_mode_ = st.GetInt("alarm_mode", 2);
+    }
+    void SaveAlarm() {
+        Settings st("beebo", true);
+        st.SetInt("alarm_h", alarm_hour_);
+        st.SetInt("alarm_m", alarm_min_);
+        st.SetInt("alarm_mode", alarm_mode_);
+    }
+
+    // ---- Dad's wake-up song ----
+    // Played from its own task in ~4 s chunks: queuing audio blocks while the
+    // speaker catches up, and checking between chunks lets a tap stop it.
+    void PlaySong() {
+        if (song_playing_.exchange(true)) return;
+        song_stop_ = false;
+        auto task = [](void* arg) {
+            auto* self = static_cast<Companion*>(arg);
+            auto& audio = Application::GetInstance().GetAudioService();
+            for (size_t i = 0; i < kWakeSongChunkCount && !self->song_stop_; i++) {
+                const auto& c = kWakeSongChunks[i];
+                audio.PlaySound(std::string_view((const char*)kWakeSong + c.offset, c.size));
+            }
+            self->song_playing_ = false;
+            vTaskDelete(nullptr);
+        };
+        if (xTaskCreate(task, "beebo_song", 6144, this, 3, nullptr) != pdPASS) {
+            song_playing_ = false;
+        }
+    }
+    void StopSong() {
+        if (!song_playing_) return;
+        song_stop_ = true;
+        Application::GetInstance().GetAudioService().ResetDecoder();
+    }
+    static const char* AlarmModeName(int m) {
+        static const char* const kNames[] = {"off", "every day", "weekdays", "weekends"};
+        return (m >= 0 && m <= 3) ? kNames[m] : "off";
+    }
+    void CheckAlarm(const struct tm& lt) {
+        if (alarm_mode_ == 0 || lt.tm_yday == alarm_fired_yday_) return;
+        bool weekend = lt.tm_wday == 0 || lt.tm_wday == 6;
+        if ((alarm_mode_ == 2 && weekend) || (alarm_mode_ == 3 && !weekend)) return;
+        int now_min = lt.tm_hour * 60 + lt.tm_min, want = alarm_hour_ * 60 + alarm_min_;
+        if (now_min < want || now_min > want + 2) return;  // fire within 2 minutes of the time
+        alarm_fired_yday_ = lt.tm_yday;
+        ESP_LOGI(kTag, "Wake-up alarm");
+        bedtime_ = false;
+        if (eyes_ && eyes_->ToysActive()) eyes_->CloseToys();
+        if (auto* bl = Board::GetInstance().GetBacklight()) bl->RestoreBrightness();
+        if (wake_screen_) wake_screen_();
+        HoldFace("happy", 10LL * 1000 * 1000);
+        last_activity_us_ = esp_timer_get_time();
+        if (IsIdle()) PlaySong();
     }
     void SaveState() {
         Settings st("beebo", true);
@@ -461,6 +527,11 @@ private:
 
     void OnTap() {
         Touched();
+        if (song_playing_) {  // a tap turns the wake-up song off
+            StopSong();
+            HoldFace("happy", kPetShowUs);
+            return;
+        }
         if (IsSpeaking()) return;  // don't fight the talking face
         int64_t now = esp_timer_get_time();
         if (now - last_pet_us_ < kTapDebounceUs) return;
@@ -579,6 +650,9 @@ private:
                                 ? (local.tm_hour >= kBedHour || local.tm_hour < kWakeHour)
                                 : (local.tm_hour >= kBedHour && local.tm_hour < kWakeHour);
         auto* backlight = Board::GetInstance().GetBacklight();
+        CheckAlarm(local);
+        // Up early with the alarm: stay awake for the rest of the morning.
+        if (alarm_fired_yday_ == local.tm_yday && local.tm_hour < kWakeHour) should_sleep = false;
 
         if (!bedtime_known_) {
             bedtime_known_ = true;  // first reading after boot: adopt quietly
@@ -590,7 +664,7 @@ private:
             bedtime_ = false;
             ESP_LOGI(kTag, "Good morning");
             if (backlight) backlight->RestoreBrightness();
-            if (IsIdle() && !face_hold_) {
+            if (IsIdle() && !face_hold_ && !song_playing_) {
                 GetDisplay()->SetEmotion("happy");
                 Application::GetInstance().PlaySound(Lang::Sounds::OGG_SUCCESS);
             }
@@ -888,6 +962,68 @@ private:
             PropertyList({Property("number", kPropertyTypeInteger, 1, 100)}),
             [](const PropertyList& props) -> ReturnValue {
                 return ListRemove("todo", props["number"].value<int>(), "to-do list");
+            });
+
+        mcp.AddTool(
+            "self.beebo.alarm_set",
+            "Set Wade's wake-up alarm, which plays Dad's song 'Eyes Open Wide'. hour 0-23 and "
+            "minute 0-59 (Central time). days: every day, weekdays, weekends or off. Only when "
+            "Wade or a parent asks.",
+            PropertyList({Property("hour", kPropertyTypeInteger, 0, 23),
+                          Property("minute", kPropertyTypeInteger, 0, 59),
+                          Property("days", kPropertyTypeString, std::string("weekdays"))}),
+            [this](const PropertyList& props) -> ReturnValue {
+                std::string days = props["days"].value<std::string>();
+                for (auto& c : days) c = (char)tolower((unsigned char)c);
+                int mode = 2;
+                if (days.find("off") != std::string::npos || days.find("no") == 0) mode = 0;
+                else if (days.find("every") != std::string::npos || days.find("daily") != std::string::npos) mode = 1;
+                else if (days.find("weekend") != std::string::npos) mode = 3;
+                alarm_hour_ = props["hour"].value<int>();
+                alarm_min_ = props["minute"].value<int>();
+                alarm_mode_ = mode;
+                alarm_fired_yday_ = -1;
+                SaveAlarm();
+                if (mode == 0) return std::string("wake-up alarm is off");
+                char buf[80];
+                snprintf(buf, sizeof(buf), "wake-up alarm set for %d:%02d %s, %s",
+                         alarm_hour_ % 12 == 0 ? 12 : alarm_hour_ % 12, alarm_min_,
+                         alarm_hour_ < 12 ? "AM" : "PM", AlarmModeName(mode));
+                return std::string(buf);
+            });
+
+        mcp.AddTool(
+            "self.beebo.alarm_get", "Tell when Wade's wake-up alarm is set for.", PropertyList(),
+            [this](const PropertyList&) -> ReturnValue {
+                if (alarm_mode_ == 0) return std::string("the wake-up alarm is off");
+                char buf[80];
+                snprintf(buf, sizeof(buf), "the wake-up alarm is %d:%02d %s, %s",
+                         alarm_hour_ % 12 == 0 ? 12 : alarm_hour_ % 12, alarm_min_,
+                         alarm_hour_ < 12 ? "AM" : "PM", AlarmModeName(alarm_mode_));
+                return std::string(buf);
+            });
+
+        mcp.AddTool(
+            "self.beebo.play_wake_song",
+            "Play Dad's song 'Eyes Open Wide' on Beebo's speaker right now (it's Wade's wake-up "
+            "song). A tap on the screen stops it. Say one short line first, then stop talking.",
+            PropertyList(), [this](const PropertyList&) -> ReturnValue {
+                // Start after Beebo finishes his sentence so the song isn't cut off.
+                esp_timer_create_args_t args = {};
+                args.callback = [](void* arg) {
+                    auto* self = static_cast<Companion*>(arg);
+                    Application::GetInstance().Schedule([self]() {
+                        if (IsIdle()) self->PlaySong();
+                    });
+                };
+                args.arg = this;
+                args.name = "beebo_song_go";
+                if (song_timer_ == nullptr) esp_timer_create(&args, &song_timer_);
+                if (song_timer_) {
+                    esp_timer_stop(song_timer_);
+                    esp_timer_start_once(song_timer_, 6LL * 1000 * 1000);
+                }
+                return std::string("the song will start in a few seconds when you're done talking");
             });
 
         mcp.AddTool(
