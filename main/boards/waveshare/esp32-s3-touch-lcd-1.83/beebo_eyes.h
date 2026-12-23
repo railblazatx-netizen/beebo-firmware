@@ -105,6 +105,7 @@ public:
         toys_.Close();
     }
     bool ToysActive() const { return toys_.active(); }
+    void SetTouchInput(lv_indev_t* indev) { toys_.SetIndev(indev); }
     // Only from the LVGL task (touch callbacks), which already holds the lock.
     Toys& toys() { return toys_; }
 

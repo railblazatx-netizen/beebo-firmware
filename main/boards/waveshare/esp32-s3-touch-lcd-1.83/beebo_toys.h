@@ -60,6 +60,10 @@ public:
 
     bool active() const { return active_; }
 
+    // Touch is read straight from the input device every frame (more reliable
+    // than indev events, which didn't reach the toys on the real hardware).
+    void SetIndev(lv_indev_t* indev) { indev_ = indev; }
+
     void Open(int kind) {
         if (root_ == nullptr) return;
         active_ = true;
@@ -67,6 +71,9 @@ public:
         lv_obj_remove_flag(root_, LV_OBJ_FLAG_HIDDEN);
         Show(kind < 0 ? kind_ : kind);
         last_frame_ms_ = lv_tick_get();
+        // Ignore the finger that is still down from opening the toys.
+        ignore_until_release_ = indev_ && lv_indev_get_state(indev_) == LV_INDEV_STATE_PRESSED;
+        was_pressed_ = ignore_until_release_;
         lv_timer_resume(timer_);
     }
 
@@ -126,6 +133,9 @@ private:
     lv_obj_t* stage_ = nullptr;
     lv_obj_t* nav_ = nullptr;
     lv_timer_t* timer_ = nullptr;
+    lv_indev_t* indev_ = nullptr;
+    bool was_pressed_ = false;
+    bool ignore_until_release_ = false;
     bool active_ = false;
     int kind_ = kSpinner;
     uint32_t last_frame_ms_ = 0, last_touch_ms_ = 0, press_ms_ = 0, last_sound_ms_ = 0;
@@ -144,6 +154,11 @@ private:
     bool grab_ = false;
     int grab_side_ = 0;
     float last_angle_ = 0;
+    float grab_start_v_ = 0;
+    // Tilt-ball game: keep the ball in the target ring.
+    float tx_ = 120, ty_ = 136;
+    int target_r_ = 40, level_ = 1;
+    uint32_t hold_ms_ = 0, win_ms_ = 0;
     int last_clock_min_ = -1;
 
     static constexpr float kPi = 3.14159265f;
@@ -232,6 +247,25 @@ private:
             Close();
             return;
         }
+        if (indev_) {
+            bool down = lv_indev_get_state(indev_) == LV_INDEV_STATE_PRESSED;
+            lv_point_t p = {0, 0};
+            lv_indev_get_point(indev_, &p);
+            if (!down) ignore_until_release_ = false;
+            if (!ignore_until_release_) {
+                if (down && !was_pressed_) {
+                    OnPress(p);
+                } else if (down) {
+                    if (OnPressing(p)) {
+                        Close();
+                        return;
+                    }
+                } else if (was_pressed_) {
+                    OnRelease();
+                }
+            }
+            was_pressed_ = down;
+        }
         switch (kind_) {
             case kSpinner: StepSpinner(dt); break;
             case kStrings: StepStrings(dt); break;
@@ -247,6 +281,7 @@ private:
             case kSpinner:
                 grab_ = true;
                 last_angle_ = atan2f(p.y - Cy(), p.x - Cx());
+                grab_start_v_ = v_;
                 break;
             case kCradle: {
                 grab_ = true;
@@ -312,7 +347,11 @@ private:
         }
     }
 
-    void ToyRelease() { grab_ = false; }
+    void ToyRelease() {
+        // A quick tap (no drag) on the spinner gives it a flick.
+        if (kind_ == kSpinner && press_travel_ < 10) v_ = grab_start_v_ + (v_ >= 0 ? 6.0f : -6.0f);
+        grab_ = false;
+    }
 
     // ---------------- Spinner ----------------
     float Cx() const { return w_ / 2.0f; }
@@ -325,6 +364,8 @@ private:
             o_[3 + i] = Circle(Cx(), Cy(), 12, lv_color_black());
         }
         o_[6] = Circle(Cx(), Cy(), kHubR, kPink);
+        Label("Swipe or tap to spin!", 36, lv_color_hex(0x9FB3C8));
+        v_ = 7.0f;  // already spinning when it opens
         StepSpinner(0);
     }
     void StepSpinner(float dt) {
@@ -427,20 +468,45 @@ private:
     // ---------------- Tilt ball ----------------
     static constexpr int kTiltR = 20;
     void BuildBall() {
+        level_ = 1;
+        target_r_ = 40;
+        tx_ = Cx();
+        ty_ = Cy();
+        hold_ms_ = win_ms_ = 0;
+        // Target ring (o_[3]) and its fill that grows while the ball is held inside (o_[4]).
+        o_[4] = Circle(tx_, ty_, 4, lv_color_hex(0x123F2A));
+        o_[3] = Circle(tx_, ty_, target_r_, lv_color_black());
+        lv_obj_set_style_bg_opa(o_[3], LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(o_[3], 4, 0);
+        lv_obj_set_style_border_color(o_[3], lv_color_hex(0x6BFF8A), 0);
+        o_[5] = Label("Tilt the ball into the ring!", 36, lv_color_hex(0x9FB3C8));
         o_[0] = Circle(Cx(), Cy(), kTiltR + 6, lv_color_hex(0x0B3A48));  // glow
         o_[1] = Circle(Cx(), Cy(), kTiltR, kCyan);
         o_[2] = Circle(Cx(), Cy(), 6, lv_color_white());
-        bx_ = Cx();
-        by_ = Cy();
+        bx_ = Cx() - 60;
+        by_ = Cy() + 50;
         bvx_ = bvy_ = 0;
     }
+    void PlaceTarget() {
+        target_r_ = level_ >= 8 ? 26 : 42 - level_ * 2;
+        int margin = target_r_ + 6;
+        tx_ = (float)(margin + esp_random() % (w_ - 2 * margin));
+        ty_ = (float)(30 + margin + esp_random() % (nav_y_ - 30 - 2 * margin));
+        lv_obj_set_size(o_[3], target_r_ * 2, target_r_ * 2);
+        Move(o_[3], tx_, ty_, target_r_);
+        hold_ms_ = 0;
+    }
     void StepBall(float dt) {
-        float gx = kTiltSignX * g_accel_x.load() * 0.9f;  // px/s^2 per milli-g
-        float gy = kTiltSignY * g_accel_y.load() * 0.9f;
+        // Gentler and steadier than before so the ball can be held still.
+        float ax = g_accel_x.load(), ay = g_accel_y.load();
+        if (fabsf(ax) < 25) ax = 0;  // small dead zone: a level Beebo keeps the ball still
+        if (fabsf(ay) < 25) ay = 0;
+        float gx = kTiltSignX * ax * 0.55f;  // px/s^2 per milli-g
+        float gy = kTiltSignY * ay * 0.55f;
         bvx_ += gx * dt;
         bvy_ += gy * dt;
-        bvx_ *= expf(-0.4f * dt);
-        bvy_ *= expf(-0.4f * dt);
+        bvx_ *= expf(-1.6f * dt);
+        bvy_ *= expf(-1.6f * dt);
         bx_ += bvx_ * dt;
         by_ += bvy_ * dt;
         float minx = kTiltR, maxx = w_ - kTiltR, miny = 30 + kTiltR, maxy = nav_y_ - kTiltR;
@@ -456,6 +522,32 @@ private:
         Move(o_[0], bx_, by_, kTiltR + 6);
         Move(o_[1], bx_, by_, kTiltR);
         Move(o_[2], bx_ - 7, by_ - 7, 6);
+
+        // Game: hold the ball inside the ring for 3 seconds.
+        uint32_t now = lv_tick_get();
+        if (win_ms_ != 0) {
+            if (now - win_ms_ > 1200) {
+                win_ms_ = 0;
+                level_++;
+                PlaceTarget();
+                char buf[40];
+                snprintf(buf, sizeof(buf), "Level %d", level_);
+                lv_label_set_text(o_[5], buf);
+            }
+            return;
+        }
+        float dx = bx_ - tx_, dy = by_ - ty_;
+        bool inside = sqrtf(dx * dx + dy * dy) < target_r_ - kTiltR * 0.4f;
+        hold_ms_ = inside ? hold_ms_ + (uint32_t)(dt * 1000) : 0;
+        int fill = (int)(target_r_ * hold_ms_ / 3000);
+        if (fill > target_r_) fill = target_r_;
+        lv_obj_set_size(o_[4], fill * 2 + 2, fill * 2 + 2);
+        Move(o_[4], tx_, ty_, fill + 1);
+        if (hold_ms_ >= 3000) {
+            win_ms_ = now;
+            lv_label_set_text(o_[5], "You did it!");
+            Sound(0);
+        }
     }
 
     // ---------------- Joy the wiener dog ----------------

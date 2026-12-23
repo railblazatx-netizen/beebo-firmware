@@ -215,6 +215,7 @@ public:
                std::function<void()> wake_screen) {
         wake_screen_ = std::move(wake_screen);
         eyes_ = eyes;
+        if (eyes_ && touch) eyes_->SetTouchInput(touch);
         setenv("TZ", kTimeZone, 1);
         tzset();
 
@@ -447,19 +448,12 @@ private:
         lv_event_code_t code = lv_event_get_code(e);
         EyesDisplay* eyes = self->eyes_;
 
-        // Toy mode: the toys get every touch.
+        // Toy mode: the toys read the touchscreen themselves each frame.
         if (eyes && eyes->ToysActive()) {
-            Toys& toys = eyes->toys();
             if (code == LV_EVENT_PRESSED) {
                 Application::GetInstance().Schedule([self]() { self->Touched(); });
-                if (self->press_opened_toys_) return;  // same press that opened them
-                toys.OnPress(p);
-            } else if (code == LV_EVENT_PRESSING) {
-                if (self->press_opened_toys_) return;
-                if (toys.OnPressing(p)) toys.Close();  // long still hold = back to eyes
-            } else {
+            } else if (code == LV_EVENT_RELEASED) {
                 self->press_opened_toys_ = false;
-                toys.OnRelease();
             }
             return;
         }
