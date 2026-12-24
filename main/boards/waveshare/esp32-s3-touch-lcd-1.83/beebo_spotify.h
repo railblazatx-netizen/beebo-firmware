@@ -572,31 +572,42 @@ private:
             "<button id=finish>Finish</button></form>";
         {
             Settings st("beebo", false);
-            bool has = !st.GetString("ntfy", "").empty();
-            inner += std::string("<h2>Messages to Dad</h2><p>") +
-                     (has ? "<b>Set up.</b> Change it below if you like. " : "") +
-                     "Install the free <b>ntfy</b> app, subscribe to a private topic name only you "
-                     "know (letters, numbers, dashes), and enter the same name here.</p><form "
-                     "method=post action=/ntfy><input name=topic id=topic placeholder='private "
-                     "topic name'><button id=save_topic>Save</button></form>";
+            inner += "<h2>Messages from Wade</h2><p>Each person installs the free <b>ntfy</b> app, "
+                     "taps +, and subscribes to their own private topic name below. Leave a box "
+                     "empty to keep what's saved.</p><form method=post action=/ntfy>";
+            static const char* kWho[4][2] = {{"ntfy", "Matt (Dad)"}, {"ntfy_mom", "Alyson (Mom)"},
+                                             {"ntfy_cath", "Catherine"}, {"ntfy_ellen", "Ellen"}};
+            for (auto& w : kWho) {
+                bool has = !st.GetString(w[0], "").empty();
+                inner += std::string("<p>") + w[1] + (has ? " <b>(set up)</b>" : "") +
+                         "<br><input name=" + w[0] + " id=" + w[0] + " placeholder='private topic name'></p>";
+            }
+            inner += "<button id=save_topic>Save</button></form>";
         }
         return SendPage(req, inner);
     }
 
     static esp_err_t PageNtfy(httpd_req_t* req) {
-        std::string topic = FormValue(ReadBody(req), "topic");
-        bool ok = topic.size() >= 8 && topic.size() <= 64;
-        for (char c : topic) {
-            if (!isalnum((unsigned char)c) && c != '-' && c != '_') ok = false;
-        }
-        if (!ok) {
-            return SendPage(req, "<p>Use 8 to 64 letters, numbers, dashes or underscores. "
-                                 "<a href=/>Back</a></p>");
-        }
+        std::string body = ReadBody(req);
+        static const char* kKeys[4] = {"ntfy", "ntfy_mom", "ntfy_cath", "ntfy_ellen"};
         Settings st("beebo", true);
-        st.SetString("ntfy", topic);
-        return SendPage(req, "<p id=done><b>Saved.</b> Wade can now say \"Hey Beebo, tell Dad "
-                             "...\". <a href=/>Back</a></p>");
+        int saved = 0;
+        for (const char* key : kKeys) {
+            std::string topic = FormValue(body, key);
+            if (topic.empty()) continue;
+            bool ok = topic.size() >= 8 && topic.size() <= 64;
+            for (char c : topic) {
+                if (!isalnum((unsigned char)c) && c != '-' && c != '_') ok = false;
+            }
+            if (!ok) {
+                return SendPage(req, "<p>Topic names need 8 to 64 letters, numbers, dashes or "
+                                     "underscores. <a href=/>Back</a></p>");
+            }
+            st.SetString(key, topic);
+            saved++;
+        }
+        return SendPage(req, "<p id=done><b>Saved " + std::to_string(saved) +
+                                 ".</b> Wade can now say \"Hey Beebo, tell Mom ...\". <a href=/>Back</a></p>");
     }
 
     static esp_err_t PageStart(httpd_req_t* req) {

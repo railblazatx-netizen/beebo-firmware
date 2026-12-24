@@ -337,6 +337,7 @@ private:
     int tap_count_ = 0;
     int64_t last_talk_us_ = 0;
     int64_t last_activity_us_ = 0;
+    int64_t last_interaction_us_ = 0;  // real touches or conversations only (not boot, not motion)
     int64_t last_checkin_us_ = 0;
     std::string timer_label_;
     int64_t timer_end_us_ = 0;
@@ -447,22 +448,23 @@ private:
     }
 
     static const char* NextTip(int i) {
+        // Kept short: the AI server rejects long cue messages.
         static const char* const kTips[] = {
-            "if he holds a finger still on your screen for a second, your fidget toys open",
-            "your toys have a fidget spinner he can flick, and guitar strings he can strum with a finger",
-            "your toys have a Newton's cradle: pull the end ball and let go",
-            "the tilt ball game: tilt you to roll the ball into the green ring and hold it there; it gets harder each level",
-            "Joy, your wiener dog friend, lives in your toys and needs him to feed her, play fetch and let her nap",
-            "he can pet Joy by rubbing her on the screen, and tap her to make her jump",
-            "you have a clock in your toys that counts down to the next holiday",
-            "he can ask you to play a song on his tablet, like 'Hey Beebo, play Jingle Bell Rock'",
-            "he can ask you to set a timer for anything, like 10 minutes of reading",
-            "you can keep notes for him and a weekend to-do list",
-            "he can ask you to send Dad a message, like 'tell Dad I finished my homework'",
-            "you have a wake-up alarm that plays Dad's song, 'Eyes Open Wide', and he can ask you to change the time",
-            "he can earn treats from you for doing active things and keep a wish list",
-            "he can ask you for a joke, a fun fact, kid news, or what movies are coming out",
-            "he can ask you to change your eye colors, like Halloween eyes or Christmas eyes",
+            "hold a finger still on your screen to open the toys",
+            "the spinner and guitar strings in your toys",
+            "the Newton's cradle in your toys",
+            "tilt ball game: roll it into the green ring",
+            "Joy needs food, fetch and naps in your toys",
+            "pet Joy by rubbing her, tap her to jump",
+            "your toy clock counts down to holidays",
+            "ask you to play songs on his tablet",
+            "ask you to set a timer",
+            "you keep notes and a weekend to-do list",
+            "ask you to message Dad, Mom or his sisters",
+            "his wake-up alarm plays Dad's song",
+            "earn treats by being active, plus a wish list",
+            "ask for jokes, fun facts, kid news or movies",
+            "ask you to change your eye colors",
         };
         constexpr int n = sizeof(kTips) / sizeof(kTips[0]);
         return kTips[((i % n) + n) % n];
@@ -472,15 +474,14 @@ private:
     // there to hear it), mention one feature he might not know about yet.
     void MaybeTip(int64_t now) {
         if (!CanTalk(now) || bedtime_ || (eyes_ && eyes_->ToysActive())) return;
-        int64_t since_touch = now - last_activity_us_;
+        if (last_interaction_us_ == 0) return;  // nobody has played with Beebo since boot
+        int64_t since_touch = now - last_interaction_us_;
         bool just_played = since_touch > 20LL * 1000000 && since_touch < 3LL * 60 * 1000000;
         if (!just_played) return;
         if (last_tip_us_ != 0 && now - last_tip_us_ < 150LL * 60 * 1000000) return;  // 2.5 hours
         last_tip_us_ = now;
-        char cue[300];
-        snprintf(cue, sizeof(cue),
-                 "(tip time: in one short, excited sentence of your own, tell Wade that %s)",
-                 NextTip(tip_index_));
+        char cue[96];
+        snprintf(cue, sizeof(cue), "(tip: %s)", NextTip(tip_index_));
         tip_index_++;
         Settings st("beebo", true);
         st.SetInt("tip_idx", tip_index_);
@@ -493,15 +494,13 @@ private:
         if (last_joy_nudge_us_ != 0 && now - last_joy_nudge_us_ < 3LL * 3600 * 1000000) return;
         const char* need = nullptr;
         if (g_joy.food < 25) need = "hungry";
-        else if (g_joy.fun < 25) need = "bored and wants to play fetch";
+        else if (g_joy.fun < 25) need = "bored";
         if (need == nullptr) return;
         // Only when someone has been around recently.
-        if (now - last_activity_us_ > 20LL * 60 * 1000000) return;
+        if (last_interaction_us_ == 0 || now - last_interaction_us_ > 20LL * 60 * 1000000) return;
         last_joy_nudge_us_ = now;
-        char cue[220];
-        snprintf(cue, sizeof(cue),
-                 "(Joy, your wiener dog friend in your toys, is %s. In one new sentence ask Wade to "
-                 "help her; he can hold a finger on your screen to open the toys)", need);
+        char cue[64];
+        snprintf(cue, sizeof(cue), "(Joy is %s: ask Wade to help her)", need);
         Say(cue);
     }
     void SaveAlarm() {
@@ -642,6 +641,7 @@ private:
 
     void Touched() {
         last_activity_us_ = esp_timer_get_time();
+        last_interaction_us_ = last_activity_us_;
         if (wake_screen_) wake_screen_();
     }
 
@@ -727,6 +727,7 @@ private:
         int64_t moved = last_motion_us_.load();
         if (moved > last_activity_us_) last_activity_us_ = moved;
         if (!IsIdle()) last_activity_us_ = now;  // talking counts too
+        if (!IsIdle() && now - last_talk_us_ > 15LL * 1000000) last_interaction_us_ = now;
 
         // Internet time once the device is online (idle means connected and activated).
         if (!sntp_started_ && IsIdle()) {
@@ -950,7 +951,30 @@ private:
         return std::string("checked off from the ") + what + ": " + removed;
     }
 
-    ReturnValue MessageDad(const std::string& raw) {
+    // Who Wade can message, the words he might use, and the setup page key
+    // holding that person's private ntfy topic.
+    struct FamilyMember {
+        const char* name;
+        const char* words[4];
+        const char* key;
+    };
+    static constexpr FamilyMember kFamily[] = {
+        {"Dad (Matt)", {"dad", "matt", "daddy", "father"}, "ntfy"},
+        {"Mom (Alyson)", {"mom", "alyson", "mommy", "mother"}, "ntfy_mom"},
+        {"Catherine", {"catherine", "cat", "cathy", ""}, "ntfy_cath"},
+        {"Ellen", {"ellen", "elle", "", ""}, "ntfy_ellen"},
+    };
+
+    ReturnValue MessageFamily(std::string who, const std::string& raw) {
+        for (auto& c : who) c = (char)tolower((unsigned char)c);
+        const FamilyMember* to = nullptr;
+        for (const auto& m : kFamily) {
+            for (const char* w : m.words) {
+                if (w[0] && who.find(w) != std::string::npos) to = &m;
+            }
+            if (to) break;
+        }
+        if (to == nullptr) return std::string("who should get it: Dad, Mom, Catherine or Ellen?");
         int64_t now = esp_timer_get_time();
         time_t t = time(nullptr);
         struct tm lt;
@@ -963,16 +987,16 @@ private:
             return std::string("just sent one; wait a minute before sending another");
         }
         if (messages_today_ >= kMaxMessagesPerDay) {
-            return std::string("that's enough messages for today; tell Dad in person");
+            return std::string("that's enough messages for today; tell them in person");
         }
         std::string topic;
         {
             Settings st("beebo", false);
-            topic = st.GetString("ntfy", "");
+            topic = st.GetString(to->key, "");
         }
         if (topic.empty()) {
-            return std::string("messages to Dad aren't set up yet; ask Dad to say 'Hey Beebo, "
-                               "open your setup page'");
+            return std::string("messages to ") + to->name +
+                   " aren't set up yet; ask Dad to open Beebo's setup page";
         }
         std::string text = CleanItem(raw, 200);
         if (text.empty()) return std::string("what should the message say?");
@@ -982,8 +1006,7 @@ private:
         http->SetHeader("Tags", "dog");
         http->SetHeader("Content-Type", "text/plain");
         http->SetContent(std::string(text));
-        if (auto opened = http->Open("POST", "https://ntfy.sh/" + UrlEncode(topic));
-            !opened) {
+        if (auto opened = http->Open("POST", "https://ntfy.sh/" + UrlEncode(topic)); !opened) {
             return std::string("couldn't send the message right now");
         }
         auto status = http->GetStatusCode();
@@ -991,7 +1014,7 @@ private:
         if (!status || *status != 200) return std::string("couldn't send the message right now");
         last_message_us_ = now;
         messages_today_++;
-        return std::string("sent to Dad's phone: ") + text;
+        return std::string("sent to ") + to->name + "'s phone: " + text;
     }
 
     // ---- Tools the AI can use during a conversation ----
@@ -1287,12 +1310,14 @@ private:
             });
 
         mcp.AddTool(
-            "self.beebo.message_dad",
-            "Send a short text message from Wade to Dad's phone, e.g. 'Can we go to the park "
-            "later?'. Only when Wade asks to tell or message Dad. Say exactly what was sent.",
-            PropertyList({Property("message", kPropertyTypeString)}),
+            "self.beebo.message_family",
+            "Text a short message from Wade to Dad, Mom, Catherine or Ellen's phone. Only when "
+            "Wade asks. Tell him exactly what was sent.",
+            PropertyList({Property("person", kPropertyTypeString),
+                          Property("message", kPropertyTypeString)}),
             [this](const PropertyList& props) -> ReturnValue {
-                return MessageDad(props["message"].value<std::string>());
+                return MessageFamily(props["person"].value<std::string>(),
+                                     props["message"].value<std::string>());
             });
 
         mcp.AddTool(
