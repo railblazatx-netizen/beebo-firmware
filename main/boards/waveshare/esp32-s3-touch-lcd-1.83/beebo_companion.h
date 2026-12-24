@@ -14,6 +14,7 @@
 #define BEEBO_COMPANION_H_
 
 #include <atomic>
+#include <map>
 #include <cmath>
 #include <string>
 #include <cstdlib>
@@ -272,6 +273,7 @@ public:
 
         last_activity_us_ = esp_timer_get_time();
         RegisterTools();
+        RegisterGroupedTools();
         spotify_.Register();
         ESP_LOGI(kTag, "Beebo companion started (bedtime %02d:00-%02d:00)", kBedHour, kWakeHour);
     }
@@ -994,8 +996,112 @@ private:
 
     // ---- Tools the AI can use during a conversation ----
 
+    // The AI server allows at most 32 tools in total, so related actions share
+    // one tool with an "action" argument. These hold the individual actions.
+    std::map<std::string, ToolCallback> subs_;
+
+    ToolResult RunSub(const std::string& group, std::string action,
+                      const std::map<std::string, std::string>& aliases, const PropertyList& props) {
+        for (auto& c : action) c = (char)tolower((unsigned char)c);
+        std::string key;
+        for (const auto& [word, sub] : aliases) {
+            if (action.find(word) != std::string::npos) {
+                key = sub;
+                break;
+            }
+        }
+        auto it = subs_.find(key);
+        if (it == subs_.end()) return std::string("unknown action for ") + group;
+        return it->second(props);
+    }
+
+    void RegisterGroupedTools() {
+        auto& mcp = McpServer::GetInstance();
+        mcp.AddTool(
+            "self.beebo.timer",
+            "Countdown timer on Beebo's screen (homework, chores, brushing teeth, a game); Beebo "
+            "chimes when it ends. action: start or cancel. minutes 1-120, label: short name like "
+            "'homework'. A new timer replaces the old one.",
+            PropertyList({Property("action", kPropertyTypeString),
+                          Property("minutes", kPropertyTypeInteger, 5, 1, 120),
+                          Property("label", kPropertyTypeString, std::string("timer"))}),
+            [this](const PropertyList& props) -> ToolResult {
+                return RunSub("timer", props["action"].value<std::string>(),
+                              {{"cancel", "timer_cancel"}, {"stop", "timer_cancel"}, {"start", "timer_start"},
+                               {"set", "timer_start"}}, props);
+            });
+        mcp.AddTool(
+            "self.beebo.wishlist",
+            "Wade's wish list of gift or shopping ideas for Mom and Dad (never buys anything). "
+            "action: add, read or clear. item: the idea, for add.",
+            PropertyList({Property("action", kPropertyTypeString),
+                          Property("item", kPropertyTypeString, std::string(""))}),
+            [this](const PropertyList& props) -> ToolResult {
+                return RunSub("wishlist", props["action"].value<std::string>(),
+                              {{"add", "wishlist_add"}, {"read", "wishlist_read"}, {"list", "wishlist_read"},
+                               {"clear", "wishlist_clear"}}, props);
+            });
+        mcp.AddTool(
+            "self.beebo.notes",
+            "Wade's notes (ideas, reminders, things to remember). action: add, read or delete. "
+            "note: the text, for add. number: which note, for delete.",
+            PropertyList({Property("action", kPropertyTypeString),
+                          Property("note", kPropertyTypeString, std::string("")),
+                          Property("number", kPropertyTypeInteger, 1, 1, 100)}),
+            [this](const PropertyList& props) -> ToolResult {
+                return RunSub("notes", props["action"].value<std::string>(),
+                              {{"add", "notes_add"}, {"save", "notes_add"}, {"read", "notes_read"},
+                               {"list", "notes_read"}, {"delete", "notes_delete"}, {"remove", "notes_delete"}},
+                              props);
+            });
+        mcp.AddTool(
+            "self.beebo.todo",
+            "Wade's to-do list (weekend plans, chores). action: add, read or done. item: the "
+            "thing to do, for add. number: which item, for done (consider a reward for chores "
+            "and active things).",
+            PropertyList({Property("action", kPropertyTypeString),
+                          Property("item", kPropertyTypeString, std::string("")),
+                          Property("number", kPropertyTypeInteger, 1, 1, 100)}),
+            [this](const PropertyList& props) -> ToolResult {
+                return RunSub("todo", props["action"].value<std::string>(),
+                              {{"add", "todo_add"}, {"read", "todo_read"}, {"list", "todo_read"},
+                               {"done", "todo_done"}, {"check", "todo_done"}, {"finish", "todo_done"}},
+                              props);
+            });
+        mcp.AddTool(
+            "self.beebo.alarm",
+            "Wade's wake-up alarm, which plays Dad's song 'Eyes Open Wide'. action: set, get or "
+            "play_song (play the song now; say one short line first, a tap stops it). For set: "
+            "hour 0-23 and minute 0-59 (Central time), days: every day, weekdays, weekends or off. "
+            "Only change it when Wade or a parent asks.",
+            PropertyList({Property("action", kPropertyTypeString),
+                          Property("hour", kPropertyTypeInteger, 7, 0, 23),
+                          Property("minute", kPropertyTypeInteger, 0, 0, 59),
+                          Property("days", kPropertyTypeString, std::string("weekdays"))}),
+            [this](const PropertyList& props) -> ToolResult {
+                return RunSub("alarm", props["action"].value<std::string>(),
+                              {{"song", "play_wake_song"}, {"play", "play_wake_song"}, {"set", "alarm_set"},
+                               {"change", "alarm_set"}, {"off", "alarm_set"}, {"get", "alarm_get"},
+                               {"check", "alarm_get"}}, props);
+            });
+        mcp.AddTool(
+            "self.beebo.joy",
+            "Joy, Beebo's blonde wiener dog pet who lives in his toys (food, fun and energy "
+            "0-100). action: status, feed, play or nap. Wade usually looks after her on the "
+            "screen (Feed, Play fetch, Nap, petting), which is more fun, so suggest that too.",
+            PropertyList({Property("action", kPropertyTypeString, std::string("status"))}),
+            [this](const PropertyList& props) -> ToolResult {
+                return RunSub("joy", props["action"].value<std::string>(),
+                              {{"status", "joy_status"}, {"check", "joy_status"}, {"how", "joy_status"},
+                               {"feed", "joy_care"}, {"food", "joy_care"}, {"play", "joy_care"},
+                               {"nap", "joy_care"}, {"sleep", "joy_care"}}, props);
+            });
+    }
+
     void RegisterTools() {
         auto& mcp = McpServer::GetInstance();
+        auto sub = [this](const std::string& name, const std::string&, const PropertyList&,
+                          ToolCallback cb) { subs_[name] = std::move(cb); };
 
         mcp.AddTool(
             "self.beebo.toys",
@@ -1053,42 +1159,36 @@ private:
                 return std::string("theme set to ") + want;
             });
 
-        mcp.AddTool(
-            "self.beebo.notes_add", "Save a note for Wade (an idea, a reminder, something to remember).",
+        sub("notes_add", "Save a note for Wade (an idea, a reminder, something to remember).",
             PropertyList({Property("note", kPropertyTypeString)}),
             [](const PropertyList& props) -> ReturnValue {
                 return ListAdd("notes", props["note"].value<std::string>(), "notes");
             });
-        mcp.AddTool(
-            "self.beebo.notes_read", "Read Wade's saved notes (numbered).", PropertyList(),
+        sub("notes_read", "Read Wade's saved notes (numbered).", PropertyList(),
             [](const PropertyList&) -> ReturnValue {
                 Settings st("beebo", false);
                 std::string l = NumberedList(st.GetString("notes", ""));
                 return l.empty() ? std::string("no notes yet") : l;
             });
-        mcp.AddTool(
-            "self.beebo.notes_delete", "Delete one of Wade's notes by its number.",
+        sub("notes_delete", "Delete one of Wade's notes by its number.",
             PropertyList({Property("number", kPropertyTypeInteger, 1, 100)}),
             [](const PropertyList& props) -> ReturnValue {
                 return ListRemove("notes", props["number"].value<int>(), "notes");
             });
 
-        mcp.AddTool(
-            "self.beebo.todo_add",
+        sub("todo_add",
             "Add something to Wade's to-do list (weekend plans, chores, things to do).",
             PropertyList({Property("item", kPropertyTypeString)}),
             [](const PropertyList& props) -> ReturnValue {
                 return ListAdd("todo", props["item"].value<std::string>(), "to-do list");
             });
-        mcp.AddTool(
-            "self.beebo.todo_read", "Read Wade's to-do list (numbered).", PropertyList(),
+        sub("todo_read", "Read Wade's to-do list (numbered).", PropertyList(),
             [](const PropertyList&) -> ReturnValue {
                 Settings st("beebo", false);
                 std::string l = NumberedList(st.GetString("todo", ""));
                 return l.empty() ? std::string("the to-do list is empty") : l;
             });
-        mcp.AddTool(
-            "self.beebo.todo_done",
+        sub("todo_done",
             "Check off (remove) a finished item from Wade's to-do list by its number. Consider a "
             "reward if it was a chore or something active.",
             PropertyList({Property("number", kPropertyTypeInteger, 1, 100)}),
@@ -1096,8 +1196,7 @@ private:
                 return ListRemove("todo", props["number"].value<int>(), "to-do list");
             });
 
-        mcp.AddTool(
-            "self.beebo.joy_status",
+        sub("joy_status",
             "Check on Joy, Beebo's blonde wiener dog pet who lives in his toys: her food, fun and "
             "energy (0-100) and mood. Wade looks after her on the screen (Feed, Play fetch, Nap, "
             "petting).",
@@ -1109,8 +1208,7 @@ private:
                 return std::string(buf);
             });
 
-        mcp.AddTool(
-            "self.beebo.joy_care",
+        sub("joy_care",
             "When Wade asks you to look after Joy by voice. action: feed, play or nap. Feeding on "
             "the screen is more fun, so suggest that too.",
             PropertyList({Property("action", kPropertyTypeString)}),
@@ -1129,8 +1227,7 @@ private:
                 return std::string("done. Joy is now ") + g_joy.Mood();
             });
 
-        mcp.AddTool(
-            "self.beebo.alarm_set",
+        sub("alarm_set",
             "Set Wade's wake-up alarm, which plays Dad's song 'Eyes Open Wide'. hour 0-23 and "
             "minute 0-59 (Central time). days: every day, weekdays, weekends or off. Only when "
             "Wade or a parent asks.",
@@ -1157,8 +1254,7 @@ private:
                 return std::string(buf);
             });
 
-        mcp.AddTool(
-            "self.beebo.alarm_get", "Tell when Wade's wake-up alarm is set for.", PropertyList(),
+        sub("alarm_get", "Tell when Wade's wake-up alarm is set for.", PropertyList(),
             [this](const PropertyList&) -> ReturnValue {
                 if (alarm_mode_ == 0) return std::string("the wake-up alarm is off");
                 char buf[80];
@@ -1168,8 +1264,7 @@ private:
                 return std::string(buf);
             });
 
-        mcp.AddTool(
-            "self.beebo.play_wake_song",
+        sub("play_wake_song",
             "Play Dad's song 'Eyes Open Wide' on Beebo's speaker right now (it's Wade's wake-up "
             "song). A tap on the screen stops it. Say one short line first, then stop talking.",
             PropertyList(), [this](const PropertyList&) -> ReturnValue {
@@ -1280,8 +1375,7 @@ private:
                 return out;
             });
 
-        mcp.AddTool(
-            "self.beebo.timer_start",
+        sub("timer_start",
             "Start a countdown timer shown on Beebo's screen (for homework, chores, brushing "
             "teeth, a game). Beebo chimes and says so when it ends. minutes 1-120, label is a "
             "short name like 'homework'. Starting a new timer replaces the old one.",
@@ -1298,8 +1392,7 @@ private:
                 return std::to_string(minutes) + " minute " + timer_label_ + " timer started";
             });
 
-        mcp.AddTool(
-            "self.beebo.timer_cancel", "Cancel the running countdown timer.", PropertyList(),
+        sub("timer_cancel", "Cancel the running countdown timer.", PropertyList(),
             [this](const PropertyList&) -> ReturnValue {
                 if (user_timer_) esp_timer_stop(user_timer_);
                 timer_end_us_ = 0;
@@ -1307,8 +1400,7 @@ private:
                 return std::string("timer cancelled");
             });
 
-        mcp.AddTool(
-            "self.beebo.wishlist_add",
+        sub("wishlist_add",
             "Save a gift or shopping idea to Wade's wish list for Mom and Dad to look at later. "
             "Never buys anything.",
             PropertyList({Property("item", kPropertyTypeString)}),
@@ -1328,8 +1420,7 @@ private:
                 return std::string("added '") + item + "' to Wade's wish list";
             });
 
-        mcp.AddTool(
-            "self.beebo.wishlist_read", "Read Wade's saved wish list (one item per line).",
+        sub("wishlist_read", "Read Wade's saved wish list (one item per line).",
             PropertyList(),
             [](const PropertyList&) -> ReturnValue {
                 Settings st("beebo", false);
@@ -1337,8 +1428,7 @@ private:
                 return list.empty() ? std::string("the wish list is empty") : list;
             });
 
-        mcp.AddTool(
-            "self.beebo.wishlist_clear",
+        sub("wishlist_clear",
             "Erase Wade's whole wish list. Only when Mom or Dad asks for it.", PropertyList(),
             [](const PropertyList&) -> ReturnValue {
                 Settings st("beebo", true);

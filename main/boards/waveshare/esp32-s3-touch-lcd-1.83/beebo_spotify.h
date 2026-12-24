@@ -181,31 +181,24 @@ public:
         mcp.AddTool(
             "self.music.spotify_control",
             "Control the family's Spotify. action: pause, resume, next, previous, volume_up, "
-            "volume_down, shuffle_on or shuffle_off.",
-            PropertyList({Property("action", kPropertyTypeString)}),
+            "volume_down, shuffle_on, shuffle_off, now_playing (say what's playing), speakers "
+            "(list devices) or choose_speaker (with name: the only device to play on from now on; "
+            "Dad wants Wade's Android tablet).",
+            PropertyList({Property("action", kPropertyTypeString),
+                          Property("name", kPropertyTypeString, std::string(""))}),
             [this](const PropertyList& props) -> ReturnValue {
-                return Control(props["action"].value<std::string>());
-            });
-
-        mcp.AddTool(
-            "self.music.spotify_now_playing", "Say what song is playing on Spotify right now.",
-            PropertyList(), [this](const PropertyList&) -> ReturnValue { return NowPlaying(); });
-
-        mcp.AddTool(
-            "self.music.spotify_speakers",
-            "List the speakers and devices Spotify can play on, and which one Beebo uses.",
-            PropertyList(), [this](const PropertyList&) -> ReturnValue { return Speakers(); });
-
-        mcp.AddTool(
-            "self.music.spotify_choose_speaker",
-            "Choose the only Spotify device Beebo plays music on from now on (Dad wants Wade's "
-            "Android tablet). name: part of the device name from spotify_speakers.",
-            PropertyList({Property("name", kPropertyTypeString)}),
-            [this](const PropertyList& props) -> ReturnValue {
-                speaker_ = props["name"].value<std::string>();
-                Settings st("spotify", true);
-                st.SetString("speaker", speaker_);
-                return std::string("Beebo will play music on '") + speaker_ + "' from now on";
+                std::string action = props["action"].value<std::string>();
+                if (action == "now_playing" || action == "what's playing") return NowPlaying();
+                if (action == "speakers" || action == "devices") return Speakers();
+                if (action == "choose_speaker") {
+                    std::string name = props["name"].value<std::string>();
+                    if (name.empty()) return std::string("which device? give part of its name");
+                    speaker_ = name;
+                    Settings st("spotify", true);
+                    st.SetString("speaker", speaker_);
+                    return std::string("Beebo will play music only on '") + speaker_ + "' from now on";
+                }
+                return Control(action);
             });
 
         mcp.AddTool(
